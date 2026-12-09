@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>RIM-BREAKER | 3D 職業級籃球投籃大賽</title>
+  <meta name="description" content="RIM-BREAKER 是一款具備真實 240Hz 球體物理、即時 Verlet 球網與破框碎裂特效的高畫質 3D WebGL 籃球遊戲。" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="game-canvas" aria-label="RIM-BREAKER 3D 籃球場"></canvas>
+
+    <!-- In-Game Minimal Broadcast HUD -->
+    <div id="hud-playing" class="hud-layer hidden">
+      <!-- Top-Left Broadcast Scorebug -->
+      <div class="scorebug">
+        <div class="scorebug-header">
+          <span id="hud-mode-badge" class="mode-tag">RIM-BREAKER</span>
+          <span id="hud-best-label" class="best-tag">BEST 0</span>
+        </div>
+        <div class="scorebug-main">
+          <div class="score-block">
+            <span class="label-xs">SCORE</span>
+            <span id="hud-score" class="score-num">0</span>
+          </div>
+          <div class="divider-v"></div>
+          <div class="meta-stack">
+            <div class="meta-row">
+              <span class="label-xs">STREAK</span>
+              <span id="hud-streak" class="streak-val">0x</span>
+            </div>
+            <div class="meta-row">
+              <span class="label-xs">FG%</span>
+              <span id="hud-fg" class="fg-val">0% (0/0)</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Overdrive Gauge -->
+        <div class="overdrive-wrap">
+          <div class="overdrive-head">
+            <span class="label-xs">RIM-BREAKER OVERDRIVE</span>
+            <span id="hud-overdrive-pct" class="od-pct">0%</span>
+          </div>
+          <div class="overdrive-track">
+            <div id="hud-overdrive-fill" class="overdrive-fill"></div>
+          </div>
+        </div>
+
+        <!-- Lives (Survival) or Rack Tracker (3PT) -->
+        <div id="hud-extra-row" class="extra-row hidden"></div>
+      </div>
+
+      <!-- Top-Right Clock & Quick Actions -->
+      <div class="top-right-panel">
+        <div class="clock-bug">
+          <div class="spot-info">
+            <span id="hud-spot-label" class="spot-name">罰球線中距離</span>
+            <span id="hud-spot-dist" class="spot-dist">4.3m • 2PT</span>
+          </div>
+          <div id="hud-clock" class="clock-val">90.0</div>
+        </div>
+
+        <div id="hud-wind-badge" class="wind-badge hidden">
+          <span id="hud-wind-arrow" class="wind-arrow">→</span>
+          <span id="hud-wind-text">風速 1.2 m/s</span>
+        </div>
+
+        <div class="quick-actions">
+          <button id="btn-mute" class="icon-btn" type="button" title="靜音切換">音效: 開</button>
+          <button id="btn-pause" class="icon-btn" type="button" title="暫停與設定">設定 / 暫停</button>
+        </div>
+      </div>
+
+      <!-- Shot Callout Banner -->
+      <div id="hud-callout" class="callout hidden">
+        <div id="hud-callout-title" class="callout-title">PERFECT SWISH!</div>
+        <div id="hud-callout-sub" class="callout-sub">+3 分 • 完美出手</div>
+      </div>
+
+      <!-- Curved SVG Precision Shot Meter & Lateral Aim Bar -->
+      <div id="shot-meter-wrap" class="shot-meter-wrap hidden" aria-hidden="true">
+        <svg class="arc-meter-svg" viewBox="0 0 180 180">
+          <!-- Background Track Arc -->
+          <path
+            d="M 38 142 A 68 68 0 0 1 142 38"
+            fill="none"
+            stroke="rgba(11, 14, 21, 0.72)"
+            stroke-width="14"
+            stroke-linecap="round"
+          />
+          <path
+            d="M 38 142 A 68 68 0 0 1 142 38"
+            fill="none"
+            stroke="rgba(247, 245, 240, 0.22)"
+            stroke-width="8"
+            stroke-linecap="round"
+          />
+          <!-- Gold Sweet Spot Arc (computed dynamically) -->
+          <path
+            id="meter-sweet-arc"
+            d="M 85 45 A 68 68 0 0 1 112 39"
+            fill="none"
+            stroke="#E8A838"
+            stroke-width="10"
+            stroke-linecap="round"
+          />
+          <!-- Fill Progress Arc -->
+          <path
+            id="meter-fill-arc"
+            d="M 38 142 A 68 68 0 0 1 38 142"
+            fill="none"
+            stroke="#F7F5F0"
+            stroke-width="8"
+            stroke-linecap="round"
+          />
+          <!-- Crisp Needle Marker -->
+          <circle id="meter-needle" cx="38" cy="142" r="7" fill="#F7F5F0" stroke="#0B0E15" stroke-width="2.5" />
+        </svg>
+        <div class="meter-caption">
+          <span id="meter-label">按住蓄力 • 金色區間出手</span>
+        </div>
+        <div class="aim-bar-wrap">
+          <span class="aim-tick-center"></span>
+          <div id="aim-dot" class="aim-dot"></div>
+        </div>
+      </div>
+
+      <!-- Control Prompt for Idle Aiming -->
+      <div id="aim-prompt" class="aim-prompt">
+        <span id="aim-prompt-text">移動滑鼠 / A D 瞄準 • 按住左鍵或空白鍵蓄力投籃</span>
+      </div>
+
+      <!-- Freestyle Bottom-Left Toolbar -->
+      <div id="freestyle-bar" class="freestyle-bar hidden">
+        <div class="fs-spots">
+          <button class="fs-btn" data-spot="free-throw" type="button">罰球線</button>
+          <button class="fs-btn" data-spot="bank-angle" type="button">45° 擦板</button>
+          <button class="fs-btn" data-spot="top-three" type="button">弧頂三分</button>
+          <button class="fs-btn" data-spot="corner-three" type="button">底角三分</button>
+          <button class="fs-btn" data-spot="logo-deep" type="button">Logo 砲</button>
+        </div>
+        <button id="btn-charge-od" class="od-trigger-btn" type="button">充能破框</button>
+      </div>
+
+      <!-- Bottom-Right Compact Telemetry Strip -->
+      <div id="telemetry-bar" class="telemetry-bar hidden">
+        <div class="tele-item">
+          <span class="tele-k">距離</span>
+          <span id="tele-dist" class="tele-v">--</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-k">入框角</span>
+          <span id="tele-angle" class="tele-v">--</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-k">弧頂高度</span>
+          <span id="tele-peak" class="tele-v">--</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-k">出手評估</span>
+          <span id="tele-quality" class="tele-v">--</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Title Screen Floating Over Live 3D Arena -->
+    <div id="screen-title" class="overlay-screen">
+      <div class="title-layout">
+        <div class="title-hero">
+          <div class="eyebrow">PRO 3D BASKETBALL SIMULATION</div>
+          <h1 class="brand-title">RIM-BREAKER</h1>
+          <p class="brand-sub">
+            240Hz 真實球體物理 • 即時 Verlet 雙材質球網 • 破框碎裂慢動作特寫
+          </p>
+          <div class="title-highscores">
+            <div class="hs-chip">
+              <span class="hs-k">破框挑戰最高</span>
+              <span id="ts-hs-rimbreaker" class="hs-v">0</span>
+            </div>
+            <div class="hs-chip">
+              <span class="hs-k">三分大賽最高</span>
+              <span id="ts-hs-threepoint" class="hs-v">0</span>
+            </div>
+            <div class="hs-chip">
+              <span class="hs-k">生存挑戰最高</span>
+              <span id="ts-hs-suddendeath" class="hs-v">0</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="setup-panel">
+          <!-- Game Mode Selector -->
+          <div class="setup-section">
+            <div class="sec-label">選擇比賽模式</div>
+            <div class="mode-grid">
+              <button class="mode-card active" data-mode="rimbreaker" type="button">
+                <div class="mc-title">破框挑戰</div>
+                <div class="mc-desc">90秒熱點計分 • 蓄滿能量直接震碎籃板玻璃 +10分</div>
+              </button>
+              <button class="mode-card" data-mode="threepoint" type="button">
+                <div class="mc-title">三分球大賽</div>
+                <div class="mc-desc">70秒 • 5個點位25球含2分花球 • 衝擊滿分30分</div>
+              </button>
+              <button class="mode-card" data-mode="suddendeath" type="button">
+                <div class="mc-title">街頭連進生存</div>
+                <div class="mc-desc">3條生命 • 射程逐步拉遠 • 戶外球場附帶真實風勢</div>
+              </button>
+              <button class="mode-card" data-mode="freestyle" type="button">
+                <div class="mc-title">自由練球</div>
+                <div class="mc-desc">WASD 自由跑位 • 實時彈道數據 • 隨時充能測試破框</div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Venue / Skin / Controls / Quality Selectors -->
+          <div class="setup-options">
+            <div class="opt-group">
+              <div class="sec-label">球場場景</div>
+              <div class="seg-row" data-group="venue">
+                <button class="seg-btn active" data-val="arena" type="button">冠軍球館</button>
+                <button class="seg-btn" data-val="rooftop" type="button">日落天台</button>
+                <button class="seg-btn" data-val="midnight" type="button">午夜雨夜球場</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <div class="sec-label">籃球塗裝</div>
+              <div class="seg-row" data-group="skin">
+                <button class="seg-btn active" data-val="classic" type="button">經典皮革</button>
+                <button class="seg-btn" data-val="moneyball" type="button">花球聯賽</button>
+                <button class="seg-btn" data-val="obsidian" type="button">黑曜金線</button>
+              </div>
+            </div>
+
+            <div class="opt-row-2">
+              <div class="opt-group">
+                <div class="sec-label">投籃操作</div>
+                <div class="seg-row" data-group="control">
+                  <button class="seg-btn active" data-val="meter" type="button">精準蓄力</button>
+                  <button class="seg-btn" data-val="swipe" type="button">滑動投籃</button>
+                </div>
+              </div>
+              <div class="opt-group">
+                <div class="sec-label">畫質等級</div>
+                <div class="seg-row" data-group="quality">
+                  <button class="seg-btn" data-val="ultra" type="button">極致</button>
+                  <button class="seg-btn active" data-val="high" type="button">高畫質</button>
+                  <button class="seg-btn" data-val="balanced" type="button">流暢</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <button id="btn-start-game" class="cta-start" type="button">開始比賽 TIP-OFF</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pause & Live Settings Modal -->
+    <div id="screen-pause" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>比賽暫停與設定</h2>
+          <button id="btn-resume" class="close-btn" type="button">繼續比賽</button>
+        </div>
+        <div class="modal-body">
+          <div class="opt-group">
+            <div class="sec-label">切換球場場景</div>
+            <div class="seg-row" data-group="pause-venue">
+              <button class="seg-btn" data-val="arena" type="button">冠軍球館</button>
+              <button class="seg-btn" data-val="rooftop" type="button">日落天台</button>
+              <button class="seg-btn" data-val="midnight" type="button">午夜雨夜球場</button>
+            </div>
+          </div>
+          <div class="opt-group">
+            <div class="sec-label">切換籃球塗裝</div>
+            <div class="seg-row" data-group="pause-skin">
+              <button class="seg-btn" data-val="classic" type="button">經典皮革</button>
+              <button class="seg-btn" data-val="moneyball" type="button">花球聯賽</button>
+              <button class="seg-btn" data-val="obsidian" type="button">黑曜金線</button>
+            </div>
+          </div>
+          <div class="opt-row-2">
+            <div class="opt-group">
+              <div class="sec-label">投籃操作</div>
+              <div class="seg-row" data-group="pause-control">
+                <button class="seg-btn" data-val="meter" type="button">精準蓄力</button>
+                <button class="seg-btn" data-val="swipe" type="button">滑動投籃</button>
+              </div>
+            </div>
+            <div class="opt-group">
+              <div class="sec-label">輔助功能</div>
+              <div class="toggle-row">
+                <button id="btn-toggle-arc" class="seg-btn active" type="button">彈道預覽: 開</button>
+                <button id="btn-toggle-assist" class="seg-btn active" type="button">標準輔助</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-restart" class="secondary-btn" type="button">重新開始</button>
+          <button id="btn-to-title" class="secondary-btn" type="button">返回主畫面</button>
+          <button id="btn-resume-primary" class="primary-btn" type="button">回到球場</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Broadcast Game-Over Summary -->
+    <div id="screen-gameover" class="modal-backdrop hidden">
+      <div class="modal-card gameover-card">
+        <div class="eyebrow">FINAL BOX SCORE</div>
+        <h2 id="go-title" class="go-title">比賽結束</h2>
+        <div class="go-score-hero">
+          <span class="label-xs">FINAL SCORE</span>
+          <div id="go-score" class="go-score-num">0</div>
+          <div id="go-highscore" class="go-hs">最高紀錄: 0</div>
+        </div>
+        <div class="go-stats-grid">
+          <div class="go-stat">
+            <span class="tele-k">命中率 FG%</span>
+            <span id="go-fg" class="go-stat-v">0%</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">空心入網</span>
+            <span id="go-swishes" class="go-stat-v">0</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">最高連進</span>
+            <span id="go-streak" class="go-stat-v">0</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">破框碎板</span>
+            <span id="go-shatters" class="go-stat-v">0</span>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-go-title" class="secondary-btn" type="button">返回主畫面</button>
+          <button id="btn-go-retry" class="primary-btn" type="button">再戰一場</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

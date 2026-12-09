@@ -1,0 +1,21 @@
+{
+  "name": "rim-breaker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "High-fidelity 3D WebGL basketball shooting game built with Three.js and TypeScript",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}
