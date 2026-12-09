@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>RIM-BREAKER | 3D 職業級籃球投籃大賽</title>
   <meta name="description" content="RIM-BREAKER 是一款具備真實 240Hz 球體物理、即時 Verlet 球網與破框碎裂特效的高畫質 3D WebGL 籃球遊戲。" />
-  <script type="module" crossorigin src="./assets/index-Dk3RHsQI.js"></script>
+  <script type="module" crossorigin src="./assets/index-CsOFzsxx.js"></script>
   <link rel="modulepreload" crossorigin href="./assets/three-CX8Hm1jK.js">
-  <link rel="stylesheet" crossorigin href="./assets/index-uJPULhcB.css">
+  <link rel="stylesheet" crossorigin href="./assets/index-BEmH3u-H.css">
 </head>
 <body>
   <div id="app">
@@ -129,9 +129,10 @@
         </div>
       </div>
 
-      <!-- Control Prompt for Idle Aiming -->
+      <!-- Control Prompt & Live Trajectory Lock Pill -->
       <div id="aim-prompt" class="aim-prompt">
-        <span id="aim-prompt-text">移動滑鼠 / A D 瞄準 • 按住左鍵或空白鍵蓄力投籃</span>
+        <span id="aim-lock-dot" class="aim-lock-dot locked"></span>
+        <span id="aim-prompt-text">綠色預測線已對準籃框 • 滑鼠/A D 微調方向 • 按住左鍵或空白鍵蓄力並在金色區放開</span>
       </div>
 
       <!-- Freestyle Bottom-Left Toolbar -->
