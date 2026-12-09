@@ -34,10 +34,19 @@ export class BallVisualAndEffects {
   private currentDisplaySkin: BallSkinId = 'classic';
   private maxAnisotropy = 8;
 
-  // Trajectory arc preview (18 spheres extending ~38% toward hoop)
-  private readonly arcMesh: THREE.InstancedMesh;
-  private readonly arcMat: THREE.MeshBasicMaterial;
-  private readonly arcCount = 18;
+  // Full-parabola trajectory prediction (48 beam segments + 28 marching beads + 3D landing reticle)
+  private readonly arcBeamMesh: THREE.InstancedMesh;
+  private readonly arcBeamMat: THREE.MeshBasicMaterial;
+  private readonly arcBeamCount = 48;
+
+  private readonly arcBeadsMesh: THREE.InstancedMesh;
+  private readonly arcBeadsMat: THREE.MeshBasicMaterial;
+  private readonly arcBeadsCount = 28;
+
+  private readonly landingReticleGroup = new THREE.Group();
+  private readonly reticleOuterMat: THREE.MeshBasicMaterial;
+  private readonly reticleInnerMat: THREE.MeshBasicMaterial;
+  private readonly upVec = new THREE.Vector3(0, 1, 0);
 
   // Embers / Chalk / Rim Sparks shared InstancedMesh
   private readonly fxMesh: THREE.InstancedMesh;
@@ -83,18 +92,53 @@ export class BallVisualAndEffects {
     this.ballMesh.receiveShadow = true;
     this.group.add(this.ballMesh);
 
-    // 2. Trajectory Preview Arc (sleek luminous dotted arc)
-    const dotGeo = new THREE.SphereGeometry(0.022, 10, 8);
-    this.arcMat = new THREE.MeshBasicMaterial({
-      color: '#f5b942',
+    // 2. Full-Parabola Trajectory Prediction Ribbon + Marching Beads + 3D Landing Reticle
+    const beamGeo = new THREE.CylinderGeometry(0.011, 0.011, 1.0, 6);
+    this.arcBeamMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
       transparent: true,
-      opacity: 0.82,
+      opacity: 0.56,
       depthWrite: false,
     });
-    this.arcMesh = new THREE.InstancedMesh(dotGeo, this.arcMat, this.arcCount);
-    this.arcMesh.frustumCulled = false;
-    this.arcMesh.visible = false;
-    this.group.add(this.arcMesh);
+    this.arcBeamMesh = new THREE.InstancedMesh(beamGeo, this.arcBeamMat, this.arcBeamCount);
+    this.arcBeamMesh.frustumCulled = false;
+    this.arcBeamMesh.visible = false;
+    this.group.add(this.arcBeamMesh);
+
+    const beadGeo = new THREE.SphereGeometry(0.028, 10, 8);
+    this.arcBeadsMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+    });
+    this.arcBeadsMesh = new THREE.InstancedMesh(beadGeo, this.arcBeadsMat, this.arcBeadsCount);
+    this.arcBeadsMesh.frustumCulled = false;
+    this.arcBeadsMesh.visible = false;
+    this.group.add(this.arcBeadsMesh);
+
+    this.reticleOuterMat = new THREE.MeshBasicMaterial({
+      color: '#38E58C',
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.reticleInnerMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.96,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const rOuter = new THREE.Mesh(new THREE.RingGeometry(0.11, 0.15, 32), this.reticleOuterMat);
+    rOuter.rotation.x = -Math.PI / 2;
+    const rInner = new THREE.Mesh(new THREE.RingGeometry(0.042, 0.068, 24), this.reticleInnerMat);
+    rInner.rotation.x = -Math.PI / 2;
+    const rDot = new THREE.Mesh(new THREE.SphereGeometry(0.028, 12, 10), this.reticleInnerMat);
+    this.landingReticleGroup.add(rOuter, rInner, rDot);
+    this.landingReticleGroup.visible = false;
+    this.group.add(this.landingReticleGroup);
 
     // 3. Particle Pool (Embers / Chalk / Sparks)
     const fxGeo = new THREE.DodecahedronGeometry(0.018, 0);
@@ -280,49 +324,181 @@ export class BallVisualAndEffects {
     spinVec: THREE.Vector3,
     windX: number,
     windZ: number,
-    isSweetSpot: boolean
-  ): void {
-    this.arcMesh.visible = visible;
-    if (!visible) return;
+    isSweetSpot: boolean,
+    timeNow: number
+  ): 'locked' | 'rim' | 'miss' {
+    this.arcBeamMesh.visible = visible;
+    this.arcBeadsMesh.visible = visible;
+    this.landingReticleGroup.visible = visible;
+    if (!visible) return 'locked';
 
-    this.arcMat.color.set(isSweetSpot ? '#FFD166' : '#E8E4DC');
-    this.arcMat.opacity = isSweetSpot ? 0.92 : 0.65;
-
-    // Simulate ~38% of flight time (~0.44s) with lightweight integration so arc matches exact physics
-    const totalPreviewTime = 0.44;
-    const subDt = totalPreviewTime / this.arcCount;
+    // Simulate full shot trajectory at 1/120s until crossing rim plane downward (or hitting floor)
+    const dtSim = 1 / 120;
+    const maxSteps = 288; // 2.4s
     const p = startPos.clone();
     const v = vel.clone();
     const cross = new THREE.Vector3();
+    const tracePts: THREE.Vector3[] = [p.clone()];
 
-    this.tmpQuat.identity();
-    for (let i = 0; i < this.arcCount; i++) {
-      // Advance 2 mini-steps per dot
-      for (let s = 0; s < 2; s++) {
-        const h = subDt * 0.5;
-        const relVx = v.x - windX;
-        const relVy = v.y;
-        const relVz = v.z - windZ;
-        const speed = Math.hypot(relVx, relVy, relVz);
-        const drag = BALL.airDragCoeff * speed;
-        cross.crossVectors(spinVec, v).multiplyScalar(BALL.magnusCoeff);
+    let landedOnRimPlane = false;
+    let landX: number = HOOP.rimCenterX;
+    let landY: number = HOOP.rimCenterY;
+    let landZ: number = HOOP.rimCenterZ;
+    let bouncedBoard = false;
+    let boardHitPos: THREE.Vector3 | null = null;
 
-        v.x += (-drag * relVx + cross.x) * h;
-        v.y += (-PHYSICS.gravity - drag * relVy + cross.y) * h;
-        v.z += (-drag * relVz + cross.z) * h;
-        p.addScaledVector(v, h);
+    const bbFaceZ = HOOP.backboardFrontZ + BALL.radius;
+
+    for (let step = 0; step < maxSteps; step++) {
+      const prevX = p.x;
+      const prevY = p.y;
+      const prevZ = p.z;
+
+      const relVx = v.x - windX;
+      const relVy = v.y;
+      const relVz = v.z - windZ;
+      const speed = Math.hypot(relVx, relVy, relVz);
+      const drag = BALL.airDragCoeff * speed;
+      cross.crossVectors(spinVec, v).multiplyScalar(BALL.magnusCoeff);
+
+      v.x += (-drag * relVx + cross.x) * dtSim;
+      v.y += (-PHYSICS.gravity - drag * relVy + cross.y) * dtSim;
+      v.z += (-drag * relVz + cross.z) * dtSim;
+      p.addScaledVector(v, dtSim);
+
+      // Check front backboard reflection so bank shots are accurately previewed
+      if (
+        !bouncedBoard &&
+        v.z < 0 &&
+        prevZ >= bbFaceZ &&
+        p.z <= bbFaceZ &&
+        Math.abs(p.x) <= HOOP.backboardHalfWidth + BALL.radius * 0.5 &&
+        p.y >= HOOP.backboardBottomY - BALL.radius * 0.5 &&
+        p.y <= HOOP.backboardTopY + BALL.radius * 0.5
+      ) {
+        const frac = (prevZ - bbFaceZ) / Math.max(1e-6, prevZ - p.z);
+        const hx = prevX + (p.x - prevX) * frac;
+        const hy = prevY + (p.y - prevY) * frac;
+        p.set(hx, hy, bbFaceZ);
+        v.z = -v.z * BALL.backboardRestitution;
+        v.x *= 0.94;
+        v.y *= 0.94;
+        bouncedBoard = true;
+        boardHitPos = p.clone();
+        tracePts.push(p.clone());
+        continue;
       }
 
-      const fade = 1 - i / this.arcCount;
-      const scale = 0.35 + fade * 0.85;
-      this.tmpScale.set(scale, scale, scale);
-      this.tmpMat.compose(p, this.tmpQuat, this.tmpScale);
-      this.arcMesh.setMatrixAt(i, this.tmpMat);
-      this.tmpColor.set(isSweetSpot ? '#FFD166' : '#F2EFE9').multiplyScalar(0.45 + fade * 0.65);
-      this.arcMesh.setColorAt(i, this.tmpColor);
+      if (step % 2 === 1) {
+        tracePts.push(p.clone());
+      }
+
+      if (v.y < 0 && prevY >= HOOP.rimCenterY && p.y <= HOOP.rimCenterY) {
+        const frac = (prevY - HOOP.rimCenterY) / Math.max(1e-6, prevY - p.y);
+        landX = prevX + (p.x - prevX) * frac;
+        landZ = prevZ + (p.z - prevZ) * frac;
+        landY = HOOP.rimCenterY;
+        tracePts.push(new THREE.Vector3(landX, landY, landZ));
+        landedOnRimPlane = true;
+        break;
+      }
+
+      if (p.y < 0.25) {
+        landX = p.x;
+        landY = p.y;
+        landZ = p.z;
+        tracePts.push(p.clone());
+        break;
+      }
     }
-    this.arcMesh.instanceMatrix.needsUpdate = true;
-    if (this.arcMesh.instanceColor) this.arcMesh.instanceColor.needsUpdate = true;
+
+    if (!landedOnRimPlane && boardHitPos) {
+      landX = boardHitPos.x;
+      landY = boardHitPos.y;
+      landZ = boardHitPos.z;
+    }
+
+    // Evaluate rim landing error for live color lock feedback
+    const rimErr = landedOnRimPlane
+      ? Math.hypot(landX - HOOP.rimCenterX, landZ - HOOP.rimCenterZ)
+      : 9.9;
+
+    let lockStatus: 'locked' | 'rim' | 'miss' = 'miss';
+    let mainHex = '#F87171';
+    if (rimErr <= 0.135) {
+      lockStatus = 'locked';
+      mainHex = isSweetSpot ? '#FFD166' : '#38E58C';
+    } else if (rimErr <= 0.275) {
+      lockStatus = 'rim';
+      mainHex = '#F5A623';
+    }
+
+    // Helper to sample uniformly along polyline tracePts
+    const sampleTrace = (u: number, out: THREE.Vector3): THREE.Vector3 => {
+      const clamped = Math.max(0, Math.min(1, u));
+      const fIdx = clamped * (tracePts.length - 1);
+      const i0 = Math.floor(fIdx);
+      const i1 = Math.min(tracePts.length - 1, i0 + 1);
+      const a = fIdx - i0;
+      return out.copy(tracePts[i0]).lerp(tracePts[i1], a);
+    };
+
+    // 1. Update continuous trajectory beam segments
+    const pA = new THREE.Vector3();
+    const pB = new THREE.Vector3();
+    const mid = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+
+    for (let i = 0; i < this.arcBeamCount; i++) {
+      const u0 = i / this.arcBeamCount;
+      const u1 = (i + 1) / this.arcBeamCount;
+      sampleTrace(u0, pA);
+      sampleTrace(u1, pB);
+      mid.copy(pA).add(pB).multiplyScalar(0.5);
+      dir.copy(pB).sub(pA);
+      const len = dir.length();
+      if (len > 1e-4) {
+        dir.divideScalar(len);
+        this.tmpQuat.setFromUnitVectors(this.upVec, dir);
+        this.tmpScale.set(1, len * 1.03, 1);
+      } else {
+        this.tmpQuat.identity();
+        this.tmpScale.set(0.001, 0.001, 0.001);
+      }
+      this.tmpMat.compose(mid, this.tmpQuat, this.tmpScale);
+      this.arcBeamMesh.setMatrixAt(i, this.tmpMat);
+
+      const brightness = 0.65 + (1 - Math.abs(u0 - 0.5)) * 0.45;
+      this.tmpColor.set(mainHex).multiplyScalar(brightness);
+      this.arcBeamMesh.setColorAt(i, this.tmpColor);
+    }
+    this.arcBeamMesh.instanceMatrix.needsUpdate = true;
+    if (this.arcBeamMesh.instanceColor) this.arcBeamMesh.instanceColor.needsUpdate = true;
+
+    // 2. Update 28 animated marching beads
+    const marchPhase = (timeNow * 1.35) % 1;
+    this.tmpQuat.identity();
+    for (let i = 0; i < this.arcBeadsCount; i++) {
+      const u = (i + marchPhase) / this.arcBeadsCount;
+      sampleTrace(u, pA);
+      const pulse = 0.72 + Math.sin(u * Math.PI) * 0.52;
+      this.tmpScale.set(pulse, pulse, pulse);
+      this.tmpMat.compose(pA, this.tmpQuat, this.tmpScale);
+      this.arcBeadsMesh.setMatrixAt(i, this.tmpMat);
+      this.tmpColor.set(mainHex).multiplyScalar(1.15);
+      this.arcBeadsMesh.setColorAt(i, this.tmpColor);
+    }
+    this.arcBeadsMesh.instanceMatrix.needsUpdate = true;
+    if (this.arcBeadsMesh.instanceColor) this.arcBeadsMesh.instanceColor.needsUpdate = true;
+
+    // 3. Position 3D landing target reticle at predicted rim crossing
+    this.landingReticleGroup.position.set(landX, landY + 0.015, landZ);
+    const rPulse = lockStatus === 'locked' ? 1.0 + Math.sin(timeNow * 8.0) * 0.1 : 1.0;
+    this.landingReticleGroup.scale.set(rPulse, 1, rPulse);
+    this.reticleOuterMat.color.set(mainHex);
+    this.reticleInnerMat.color.set(lockStatus === 'locked' ? '#FFFFFF' : mainHex);
+
+    return lockStatus;
   }
 
   private spawnFxParticle(
@@ -494,8 +670,15 @@ export class BallVisualAndEffects {
     this.skinCache.clear();
     this.ballMesh.geometry.dispose();
     this.ballMat.dispose();
-    this.arcMesh.geometry.dispose();
-    this.arcMat.dispose();
+    this.arcBeamMesh.geometry.dispose();
+    this.arcBeamMat.dispose();
+    this.arcBeadsMesh.geometry.dispose();
+    this.arcBeadsMat.dispose();
+    this.landingReticleGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) obj.geometry.dispose();
+    });
+    this.reticleOuterMat.dispose();
+    this.reticleInnerMat.dispose();
     this.fxMesh.geometry.dispose();
     (this.fxMesh.material as THREE.Material).dispose();
     this.confettiMesh.geometry.dispose();

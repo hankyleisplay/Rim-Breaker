@@ -39,8 +39,8 @@ export function solveIdealShotVelocity(
   const ux = dx / horizDist;
   const uz = dz / horizDist;
 
-  // Optimal NBA arc peak scales with distance for 46-52 deg entry angle
-  const desiredPeakY = Math.max(startPos.y + 0.85, 4.08 + Math.min(2.15, horizDist * 0.145));
+  // Optimal NBA arc peak scales with distance for 46-52 deg entry angle while staying inside camera view
+  const desiredPeakY = Math.max(startPos.y + 0.72, 3.92 + Math.min(1.65, horizDist * 0.115));
   const hUp = Math.max(0.35, desiredPeakY - startPos.y);
   const hDown = Math.max(0.35, desiredPeakY - targetPos.y);
 
@@ -62,8 +62,8 @@ export function solveIdealShotVelocity(
   let finalFlightTime = tEst;
   let finalPeakY = desiredPeakY;
 
-  // 4-iteration closed-loop shooting calibration under full drag + Magnus + wind
-  for (let iter = 0; iter < 4; iter++) {
+  // 6-iteration closed-loop shooting calibration under full drag + Magnus + wind
+  for (let iter = 0; iter < 6; iter++) {
     simPos.copy(startPos);
     simVel.copy(vGuess);
     let peakY = startPos.y;

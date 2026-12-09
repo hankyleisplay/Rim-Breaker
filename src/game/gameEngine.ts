@@ -104,6 +104,7 @@ export class GameEngine {
   private shotIdCounter = 0;
   private lastShot: ShotTelemetry | null = null;
   private lastCountdownWhole = -1;
+  private previewLock: 'locked' | 'rim' | 'miss' = 'locked';
 
   // Slow-mo shatter & camera dynamics
   private slowMoTimer = 0;
@@ -1025,24 +1026,24 @@ export class GameEngine {
       !this.hoop.backboardShattered;
     if (showPreview) {
       const startPos = this.getShooterBallHoldPosition();
-      const powerMult = this.input.isCharging
-        ? 1.0 + (this.input.currentMeterValue - this.input.sweetSpotCenter) * (this.settings.aimAssist ? 0.21 : 0.28)
-        : 1.0;
+      const powerMult = this.input.getPreviewPowerMultiplier();
       const preview = this.computePerturbedShot(startPos, this.input.currentAimOffsetX, powerMult);
       const inSweet =
-        this.input.isCharging &&
-        Math.abs(this.input.currentMeterValue - this.input.sweetSpotCenter) <= this.input.sweetSpotHalfWidth;
-      this.effects.updateTrajectoryPreview(
+        (this.input.isCharging &&
+          Math.abs(this.input.currentMeterValue - this.input.sweetSpotCenter) <= this.input.sweetSpotHalfWidth) ||
+        (this.input.isDraggingSwipe && Math.abs(powerMult - 1.0) <= 0.015);
+      this.previewLock = this.effects.updateTrajectoryPreview(
         true,
         startPos,
         preview.velocity,
         preview.spin,
         this.wind.x,
         this.wind.z,
-        inSweet
+        inSweet,
+        timeSec
       );
     } else {
-      this.effects.updateTrajectoryPreview(false, this.physics.pos, this.physics.vel, this.physics.spin, 0, 0, false);
+      this.effects.updateTrajectoryPreview(false, this.physics.pos, this.physics.vel, this.physics.spin, 0, 0, false, timeSec);
     }
 
     this.effects.updateHotspot(
@@ -1064,9 +1065,9 @@ export class GameEngine {
     // 9. Update Broadcast Camera
     this.updateCamera(dt, timeSec);
 
-    // 10. Throttled UI Snapshot (~30Hz when charging/playing, instant on events)
+    // 10. Throttled UI Snapshot (~60Hz when charging/dragging, ~20Hz idle)
     this.snapshotAccum += dt;
-    const snapInterval = this.input.isCharging ? 0.016 : 0.05;
+    const snapInterval = this.input.isCharging || this.input.isDraggingSwipe ? 0.016 : 0.05;
     if (this.snapshotAccum >= snapInterval) {
       this.snapshotAccum = 0;
       this.emitSnapshot();
@@ -1078,6 +1079,8 @@ export class GameEngine {
     const camPose = this.computeShooterCameraPose(0);
     this.cameraPosSmooth.copy(camPose.pos);
     this.cameraLookAt.copy(camPose.lookAt);
+    this.camera.fov = 58;
+    this.camera.updateProjectionMatrix();
     this.camera.position.copy(this.cameraPosSmooth);
     this.camera.lookAt(this.cameraLookAt);
   }
@@ -1089,9 +1092,9 @@ export class GameEngine {
     const ux = dx / dist;
     const uz = dz / dist;
 
-    // Pull camera back behind shooter, tightening slightly near sideline fences so we never clip fences
+    // Pull camera back comfortably behind shooter so full arc + hoop + reticle fit cleanly
     const nearSideline = Math.abs(this.shooterX) > 5.4;
-    const backDist = nearSideline ? 1.28 : 1.72;
+    const backDist = nearSideline ? 1.55 : 2.10;
     const rightX = -uz;
     const rightZ = ux;
 
@@ -1099,11 +1102,11 @@ export class GameEngine {
       ? Math.min(BALL.jumpLiftMeters, (this.input.currentMeterValue / 0.78) * BALL.jumpLiftMeters)
       : this.releaseJumpLift;
 
-    const swayX = Math.sin(timeSec * 1.1) * 0.028;
-    const swayY = Math.cos(timeSec * 1.55) * 0.018;
+    const swayX = Math.sin(timeSec * 1.1) * 0.025;
+    const swayY = Math.cos(timeSec * 1.55) * 0.016;
 
     let camX = this.shooterX - ux * backDist + rightX * 0.1 + swayX;
-    const camY = 2.26 + lift * 0.72 + swayY;
+    const camY = 2.38 + lift * 0.72 + swayY;
     let camZ = this.shooterZ - uz * backDist + rightZ * 0.1;
 
     // Clamp cleanly inside court fences/boards
@@ -1112,7 +1115,7 @@ export class GameEngine {
 
     const lookAt = new THREE.Vector3(
       HOOP.rimCenterX + this.input.currentAimOffsetX * 0.35,
-      2.74 + lift * 0.12,
+      3.04 + lift * 0.12,
       HOOP.rimCenterZ
     );
     return { pos: new THREE.Vector3(camX, camY, camZ), lookAt };
@@ -1155,7 +1158,7 @@ export class GameEngine {
       this.cameraPosSmooth.lerp(pose.pos, Math.min(1, dt * lerpRate));
       this.cameraLookAt.lerp(pose.lookAt, Math.min(1, dt * 9.5));
 
-      const targetFov = 52 + this.releaseFovBoost;
+      const targetFov = 58 + this.releaseFovBoost;
       if (Math.abs(this.camera.fov - targetFov) > 0.05) {
         this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
         this.camera.updateProjectionMatrix();
@@ -1221,6 +1224,8 @@ export class GameEngine {
 
       meterValue: this.input.currentMeterValue,
       meterCharging: this.input.isCharging,
+      isDraggingSwipe: this.input.isDraggingSwipe,
+      previewLock: this.previewLock,
       sweetSpotCenter: this.input.sweetSpotCenter,
       sweetSpotHalfWidth: this.input.sweetSpotHalfWidth,
       aimOffsetX: this.input.currentAimOffsetX,

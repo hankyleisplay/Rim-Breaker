@@ -11,6 +11,8 @@ export interface MovementVector {
   z: number;
 }
 
+const CHARGE_RATE_PER_SEC = 0.84; // reaches sweetSpotCenter (0.78) at ~905ms
+
 export class InputController {
   private readonly canvas: HTMLCanvasElement;
 
@@ -25,9 +27,13 @@ export class InputController {
   private meterVal = 0;
   readonly sweetSpotCenter = 0.78;
   private aimOffsetX = 0;
+  private keyboardAimUsed = false;
+
+  // Drag / Swipe state
   private swipeStartX = 0;
   private swipeStartY = 0;
-  private swipeStartTime = 0;
+  private swipePowerMult = 1.0;
+  private swipeReleasePct = 0.78;
   private pointerDown = false;
   private spaceDown = false;
 
@@ -74,20 +80,27 @@ export class InputController {
 
   resetAim(): void {
     this.aimOffsetX = 0;
+    this.keyboardAimUsed = false;
     this.charging = false;
     this.meterVal = 0;
+    this.swipePowerMult = 1.0;
+    this.swipeReleasePct = this.sweetSpotCenter;
   }
 
   get maxAimOffsetX(): number {
-    return this.aimAssist ? 0.42 : 0.72;
+    return this.aimAssist ? 0.34 : 0.62;
   }
 
   get sweetSpotHalfWidth(): number {
-    return this.aimAssist ? 0.068 : 0.044;
+    return this.aimAssist ? 0.088 : 0.052;
   }
 
   get isCharging(): boolean {
     return this.charging;
+  }
+
+  get isDraggingSwipe(): boolean {
+    return this.scheme === 'swipe' && this.pointerDown;
   }
 
   get currentMeterValue(): number {
@@ -96,6 +109,25 @@ export class InputController {
 
   get currentAimOffsetX(): number {
     return this.aimOffsetX;
+  }
+
+  computePowerMultiplier(releasePct: number): number {
+    const err = releasePct - this.sweetSpotCenter;
+    const hw = this.sweetSpotHalfWidth;
+    if (Math.abs(err) <= hw) {
+      // Generous sweet-spot plateau so anywhere inside Gold Zone is a clean make
+      return 1.0 + (err / hw) * 0.008;
+    }
+    const excess = err - Math.sign(err) * hw;
+    const slope = this.aimAssist ? 0.22 : 0.30;
+    return Math.max(0.76, Math.min(1.22, 1.0 + Math.sign(err) * 0.008 + excess * slope));
+  }
+
+  getPreviewPowerMultiplier(): number {
+    if (this.scheme === 'meter') {
+      return this.charging ? this.computePowerMultiplier(this.meterVal) : 1.0;
+    }
+    return this.pointerDown ? this.swipePowerMult : 1.0;
   }
 
   getFreestyleMoveVector(): MovementVector {
@@ -125,22 +157,32 @@ export class InputController {
         if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) aimKey += 1;
       }
       if (aimKey !== 0) {
+        this.keyboardAimUsed = true;
         this.aimOffsetX = Math.max(
           -this.maxAimOffsetX,
-          Math.min(this.maxAimOffsetX, this.aimOffsetX + aimKey * dt * 0.85)
+          Math.min(this.maxAimOffsetX, this.aimOffsetX + aimKey * dt * 0.68)
         );
       }
     }
 
     if (this.scheme === 'meter' && this.charging) {
-      // Wall-clock jump-shot arc charge: reaches sweet spot (0.78) at ~704ms regardless of FPS
       const elapsedSec = Math.max(0, (performance.now() - this.chargeStartMs) * 0.001);
-      this.meterVal = 0.02 + elapsedSec * 1.08;
+      this.meterVal = 0.02 + elapsedSec * CHARGE_RATE_PER_SEC;
       if (this.meterVal >= 1.12) {
         this.meterVal = 1.12;
         this.fireMeterShot();
       }
     }
+  }
+
+  private mapPointerToAimOffset(clientX: number): number {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    const normX = (clientX - rect.left) / rect.width - 0.5;
+    const deadzone = this.aimAssist ? 0.18 : 0.04;
+    if (Math.abs(normX) <= deadzone) return 0;
+    const adjusted = (normX - Math.sign(normX) * deadzone) / (0.5 - deadzone);
+    return Math.max(-this.maxAimOffsetX, Math.min(this.maxAimOffsetX, adjusted * this.maxAimOffsetX));
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
@@ -151,9 +193,13 @@ export class InputController {
     this.pointerDown = true;
     this.swipeStartX = e.clientX;
     this.swipeStartY = e.clientY;
-    this.swipeStartTime = performance.now();
+    this.swipePowerMult = 1.0;
+    this.swipeReleasePct = this.sweetSpotCenter;
 
     if (this.scheme === 'meter') {
+      if (!this.keyboardAimUsed) {
+        this.aimOffsetX = this.mapPointerToAimOffset(e.clientX);
+      }
       this.charging = true;
       this.chargeStartMs = performance.now();
       this.meterVal = 0.02;
@@ -166,20 +212,21 @@ export class InputController {
     if (rect.width <= 0) return;
 
     if (this.scheme === 'meter') {
-      // Map normalized screen X around center [-0.5..+0.5] to subtle lateral aim
-      const normX = (e.clientX - rect.left) / rect.width - 0.5;
-      // Deadzone in center 8% so quick centered clicks stay dead-on
-      const adjusted = Math.abs(normX) < 0.04 ? 0 : (normX - Math.sign(normX) * 0.04) / 0.46;
-      const scale = this.aimAssist ? 0.55 : 1.0;
-      this.aimOffsetX = Math.max(
-        -this.maxAimOffsetX,
-        Math.min(this.maxAimOffsetX, adjusted * this.maxAimOffsetX * scale)
-      );
+      this.keyboardAimUsed = false;
+      this.aimOffsetX = this.mapPointerToAimOffset(e.clientX);
     } else if (this.pointerDown) {
       const dxNorm = (e.clientX - this.swipeStartX) / Math.max(240, rect.width);
       this.aimOffsetX = Math.max(
         -this.maxAimOffsetX,
-        Math.min(this.maxAimOffsetX, dxNorm * 1.65)
+        Math.min(this.maxAimOffsetX, dxNorm * 1.45)
+      );
+      const dragDistY = Math.abs(e.clientY - this.swipeStartY);
+      const t = Math.max(0, Math.min(1, (dragDistY - 30) / 230));
+      // 145px drag (t = 0.50) => 1.000 ideal power
+      this.swipePowerMult = 0.82 + t * 0.36;
+      this.swipeReleasePct = Math.max(
+        0.15,
+        Math.min(1.12, this.sweetSpotCenter + (this.swipePowerMult - 1.0) / 0.22)
       );
     }
   };
@@ -197,31 +244,17 @@ export class InputController {
     if (this.scheme === 'meter') {
       if (this.charging) {
         const elapsedSec = Math.max(0, (performance.now() - this.chargeStartMs) * 0.001);
-        this.meterVal = Math.min(1.12, 0.02 + elapsedSec * 1.08);
+        this.meterVal = Math.min(1.12, 0.02 + elapsedSec * CHARGE_RATE_PER_SEC);
         this.fireMeterShot();
       }
     } else {
-      // Swipe shot: upward drag (-dy > 28px) fires ball
-      const dy = this.swipeStartY - e.clientY;
-      const dx = e.clientX - this.swipeStartX;
-      if (dy < 28) return;
-
-      const elapsedMs = Math.max(55, Math.min(750, performance.now() - this.swipeStartTime));
-      const speedPxPerSec = dy / (elapsedMs / 1000);
-      // Calibrated comfortable swipe speed ~1150 px/s -> 1.0 ideal power
-      const normSpeed = speedPxPerSec / 1150;
-      const powerMult = Math.max(0.84, Math.min(1.18, 0.72 + normSpeed * 0.28));
-      const releasePct = Math.max(0.15, Math.min(1.12, this.sweetSpotCenter + (powerMult - 1.0) / 0.22));
-      const rect = this.canvas.getBoundingClientRect();
-      const aimOff = Math.max(
-        -this.maxAimOffsetX,
-        Math.min(this.maxAimOffsetX, (dx / Math.max(260, rect.width)) * 1.5)
-      );
+      const dragDistY = Math.abs(e.clientY - this.swipeStartY);
+      if (dragDistY < 28) return;
 
       this.onShotCallback({
-        aimOffsetX: aimOff,
-        powerMultiplier: powerMult,
-        releasePct,
+        aimOffsetX: this.aimOffsetX,
+        powerMultiplier: this.swipePowerMult,
+        releasePct: this.swipeReleasePct,
       });
     }
   };
@@ -254,7 +287,7 @@ export class InputController {
       this.spaceDown = false;
       if (this.canShoot && this.scheme === 'meter' && this.charging) {
         const elapsedSec = Math.max(0, (performance.now() - this.chargeStartMs) * 0.001);
-        this.meterVal = Math.min(1.12, 0.02 + elapsedSec * 1.08);
+        this.meterVal = Math.min(1.12, 0.02 + elapsedSec * CHARGE_RATE_PER_SEC);
         this.fireMeterShot();
       }
     }
@@ -273,14 +306,9 @@ export class InputController {
     this.charging = false;
     this.meterVal = 0;
 
-    // Power curve: sweetSpotCenter (0.78) => 1.000 ideal velocity
-    const err = releasePct - this.sweetSpotCenter;
-    const assistDamp = this.aimAssist ? 0.21 : 0.28;
-    const powerMultiplier = Math.max(0.78, Math.min(1.22, 1.0 + err * assistDamp));
-
     this.onShotCallback({
       aimOffsetX: this.aimOffsetX,
-      powerMultiplier,
+      powerMultiplier: this.computePowerMultiplier(releasePct),
       releasePct,
     });
   }

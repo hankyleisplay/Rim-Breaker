@@ -89,6 +89,8 @@ export interface GameSnapshot {
 
   meterValue: number;
   meterCharging: boolean;
+  isDraggingSwipe: boolean;
+  previewLock: 'locked' | 'rim' | 'miss';
   sweetSpotCenter: number;
   sweetSpotHalfWidth: number;
   aimOffsetX: number;

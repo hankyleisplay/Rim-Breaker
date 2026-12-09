@@ -66,6 +66,7 @@ export class HudController {
   private readonly meterLabel = document.getElementById('meter-label')!;
   private readonly aimDot = document.getElementById('aim-dot')!;
   private readonly aimPrompt = document.getElementById('aim-prompt')!;
+  private readonly aimLockDot = document.getElementById('aim-lock-dot')!;
   private readonly aimPromptText = document.getElementById('aim-prompt-text')!;
 
   private readonly freestyleBar = document.getElementById('freestyle-bar')!;
@@ -298,27 +299,48 @@ export class HudController {
       this.meterFillArc.setAttribute('d', describeArc(90, 90, 68, 0, Math.max(0.01, prog)));
 
       const inSweet = Math.abs(snap.meterValue - snap.sweetSpotCenter) <= snap.sweetSpotHalfWidth;
-      this.meterFillArc.setAttribute('stroke', inSweet ? '#FFCA5F' : '#F7F5F0');
+      this.meterFillArc.setAttribute('stroke', inSweet && snap.previewLock === 'locked' ? '#38E58C' : inSweet ? '#FFCA5F' : '#F7F5F0');
       const [nx, ny] = arcPoint(90, 90, 68, prog);
       this.meterNeedle.setAttribute('cx', nx.toFixed(1));
       this.meterNeedle.setAttribute('cy', ny.toFixed(1));
       this.meterNeedle.setAttribute('fill', inSweet ? '#FFCA5F' : '#F7F5F0');
-      this.meterLabel.textContent = inSweet ? 'PERFECT! 放開出手!' : '對準金色區間放開';
+      if (inSweet && snap.previewLock === 'locked') {
+        this.meterLabel.textContent = '已鎖定籃框 • 放開空心入網!';
+        this.meterLabel.style.color = '#38E58C';
+      } else if (inSweet) {
+        this.meterLabel.textContent = 'PERFECT 區間 • 注意方向微調!';
+        this.meterLabel.style.color = '#FFCA5F';
+      } else {
+        this.meterLabel.textContent = '對準金色區間與籃框落點放開';
+        this.meterLabel.style.color = '#FFCA5F';
+      }
 
       const aimPct = 50 + (snap.aimOffsetX / Math.max(0.01, snap.maxAimOffsetX)) * 45;
       this.aimDot.style.left = `${aimPct.toFixed(1)}%`;
     }
 
-    // Idle Aim Prompt
+    // Idle / Dragging Aim Prompt + Live Trajectory Lock Indicator
     const showPrompt = snap.phase === 'playing' && !snap.shotActive && !snap.meterCharging;
     this.aimPrompt.classList.toggle('hidden', !showPrompt);
+    this.aimPrompt.classList.toggle('freestyle-lift', snap.mode === 'freestyle');
     if (showPrompt) {
+      this.aimLockDot.className = `aim-lock-dot ${snap.previewLock}`;
       if (snap.controlScheme === 'swipe') {
-        this.aimPromptText.textContent = '向上滑動並放開即可投籃 • 左右偏移控制方向';
-      } else if (snap.mode === 'freestyle') {
-        this.aimPromptText.textContent = 'WASD 自由移動 • 滑鼠瞄準 • 按住左鍵或空白鍵蓄力投籃';
+        if (snap.isDraggingSwipe) {
+          this.aimPromptText.textContent =
+            snap.previewLock === 'locked'
+              ? '已鎖定籃框 • 放開立即空心出手!'
+              : '上下拖曳調力度 • 左右移動把落點圈對準籃框中心';
+        } else {
+          this.aimPromptText.textContent = '按住並上下拖曳調整拋物線力度 • 把落點圈對準籃框放開';
+        }
+      } else if (snap.previewLock === 'locked') {
+        this.aimPromptText.textContent =
+          snap.mode === 'freestyle'
+            ? '已鎖定籃框 • WASD 移動 • 按住左鍵或空白鍵蓄力並在金色區放開'
+            : '已鎖定籃框 • 按住左鍵或空白鍵蓄力並在金色區放開';
       } else {
-        this.aimPromptText.textContent = '滑鼠 / A D 瞄準 • 按住左鍵或空白鍵蓄力並在金色區放開';
+        this.aimPromptText.textContent = '方向偏移 • 往中央移動滑鼠或 A/D 將預測圈對準籃框中心';
       }
     }
 
