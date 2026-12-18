@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { BALL, HOOP, PHYSICS } from '../physics/constants.ts';
+import { applyBackboardBounce } from '../physics/ballPhysics.ts';
 import { createBasketballTextures, type PBRTextureSet } from '../graphics/textures.ts';
-import type { BallSkinId } from '../types.ts';
+import type { BallSkinId, PreviewLockStatus } from '../types.ts';
 
 interface EmberParticle {
   active: boolean;
@@ -34,7 +35,7 @@ export class BallVisualAndEffects {
   private currentDisplaySkin: BallSkinId = 'classic';
   private maxAnisotropy = 8;
 
-  // Full-parabola trajectory prediction (48 beam segments + 28 marching beads + 3D landing reticle)
+  // Full-parabola trajectory prediction (48 beam segments + 28 marching beads + dual 3D reticles)
   private readonly arcBeamMesh: THREE.InstancedMesh;
   private readonly arcBeamMat: THREE.MeshBasicMaterial;
   private readonly arcBeamCount = 48;
@@ -46,6 +47,11 @@ export class BallVisualAndEffects {
   private readonly landingReticleGroup = new THREE.Group();
   private readonly reticleOuterMat: THREE.MeshBasicMaterial;
   private readonly reticleInnerMat: THREE.MeshBasicMaterial;
+
+  private readonly glassReticleGroup = new THREE.Group();
+  private readonly glassReticleOuterMat: THREE.MeshBasicMaterial;
+  private readonly glassReticleInnerMat: THREE.MeshBasicMaterial;
+
   private readonly upVec = new THREE.Vector3(0, 1, 0);
 
   // Embers / Chalk / Rim Sparks shared InstancedMesh
@@ -92,7 +98,7 @@ export class BallVisualAndEffects {
     this.ballMesh.receiveShadow = true;
     this.group.add(this.ballMesh);
 
-    // 2. Full-Parabola Trajectory Prediction Ribbon + Marching Beads + 3D Landing Reticle
+    // 2. Full-Parabola Trajectory Prediction Ribbon + Marching Beads + Dual 3D Reticles
     const beamGeo = new THREE.CylinderGeometry(0.011, 0.011, 1.0, 6);
     this.arcBeamMat = new THREE.MeshBasicMaterial({
       color: '#ffffff',
@@ -138,6 +144,29 @@ export class BallVisualAndEffects {
     const rDot = new THREE.Mesh(new THREE.SphereGeometry(0.028, 12, 10), this.reticleInnerMat);
     this.landingReticleGroup.add(rOuter, rInner, rDot);
     this.landingReticleGroup.visible = false;
+    this.group.add(this.landingReticleGroup);
+
+    // Vertical glass contact reticle flush on backboard front face (+Z facing shooter)
+    this.glassReticleOuterMat = new THREE.MeshBasicMaterial({
+      color: '#38BDF8',
+      transparent: true,
+      opacity: 0.95,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.glassReticleInnerMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.95,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const gOuter = new THREE.Mesh(new THREE.RingGeometry(0.085, 0.125, 28), this.glassReticleOuterMat);
+    const gInner = new THREE.Mesh(new THREE.RingGeometry(0.028, 0.048, 20), this.glassReticleInnerMat);
+    const gDot = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 8), this.glassReticleInnerMat);
+    this.glassReticleGroup.add(gOuter, gInner, gDot);
+    this.glassReticleGroup.visible = false;
+    this.group.add(this.glassReticleGroup);
     this.group.add(this.landingReticleGroup);
 
     // 3. Particle Pool (Embers / Chalk / Sparks)
@@ -326,18 +355,23 @@ export class BallVisualAndEffects {
     windZ: number,
     isSweetSpot: boolean,
     timeNow: number
-  ): 'locked' | 'rim' | 'miss' {
+  ): PreviewLockStatus {
     this.arcBeamMesh.visible = visible;
     this.arcBeadsMesh.visible = visible;
     this.landingReticleGroup.visible = visible;
-    if (!visible) return 'locked';
+    if (!visible) {
+      this.glassReticleGroup.visible = false;
+      return 'swish';
+    }
 
-    // Simulate full shot trajectory at 1/120s until crossing rim plane downward (or hitting floor)
+    // Simulate full shot trajectory at 1/120s matching BallPhysics stepSub + applyBackboardBounce
     const dtSim = 1 / 120;
-    const maxSteps = 288; // 2.4s
+    const maxSteps = 320;
     const p = startPos.clone();
     const v = vel.clone();
+    const s = spinVec.clone();
     const cross = new THREE.Vector3();
+    const bbNormal = new THREE.Vector3(0, 0, 1);
     const tracePts: THREE.Vector3[] = [p.clone()];
 
     let landedOnRimPlane = false;
@@ -359,14 +393,15 @@ export class BallVisualAndEffects {
       const relVz = v.z - windZ;
       const speed = Math.hypot(relVx, relVy, relVz);
       const drag = BALL.airDragCoeff * speed;
-      cross.crossVectors(spinVec, v).multiplyScalar(BALL.magnusCoeff);
+      cross.crossVectors(s, v).multiplyScalar(BALL.magnusCoeff);
 
       v.x += (-drag * relVx + cross.x) * dtSim;
       v.y += (-PHYSICS.gravity - drag * relVy + cross.y) * dtSim;
       v.z += (-drag * relVz + cross.z) * dtSim;
+      s.multiplyScalar(1 - 0.14 * dtSim);
       p.addScaledVector(v, dtSim);
 
-      // Check front backboard reflection so bank shots are accurately previewed
+      // Exact shared backboard collision + bounce math
       if (
         !bouncedBoard &&
         v.z < 0 &&
@@ -380,9 +415,7 @@ export class BallVisualAndEffects {
         const hx = prevX + (p.x - prevX) * frac;
         const hy = prevY + (p.y - prevY) * frac;
         p.set(hx, hy, bbFaceZ);
-        v.z = -v.z * BALL.backboardRestitution;
-        v.x *= 0.94;
-        v.y *= 0.94;
+        applyBackboardBounce(v, s, bbNormal);
         bouncedBoard = true;
         boardHitPos = p.clone();
         tracePts.push(p.clone());
@@ -418,15 +451,18 @@ export class BallVisualAndEffects {
       landZ = boardHitPos.z;
     }
 
-    // Evaluate rim landing error for live color lock feedback
+    // Evaluate rim landing error for live color & lock feedback
     const rimErr = landedOnRimPlane
       ? Math.hypot(landX - HOOP.rimCenterX, landZ - HOOP.rimCenterZ)
       : 9.9;
 
-    let lockStatus: 'locked' | 'rim' | 'miss' = 'miss';
+    let lockStatus: PreviewLockStatus = 'miss';
     let mainHex = '#F87171';
-    if (rimErr <= 0.135) {
-      lockStatus = 'locked';
+    if (bouncedBoard && rimErr <= 0.165) {
+      lockStatus = 'bank';
+      mainHex = isSweetSpot ? '#7DD3FC' : '#38BDF8';
+    } else if (!bouncedBoard && rimErr <= 0.135) {
+      lockStatus = 'swish';
       mainHex = isSweetSpot ? '#FFD166' : '#38E58C';
     } else if (rimErr <= 0.275) {
       lockStatus = 'rim';
@@ -493,10 +529,27 @@ export class BallVisualAndEffects {
 
     // 3. Position 3D landing target reticle at predicted rim crossing
     this.landingReticleGroup.position.set(landX, landY + 0.015, landZ);
-    const rPulse = lockStatus === 'locked' ? 1.0 + Math.sin(timeNow * 8.0) * 0.1 : 1.0;
+    const isLocked = lockStatus === 'swish' || lockStatus === 'bank';
+    const rPulse = isLocked ? 1.0 + Math.sin(timeNow * 8.0) * 0.1 : 1.0;
     this.landingReticleGroup.scale.set(rPulse, 1, rPulse);
     this.reticleOuterMat.color.set(mainHex);
-    this.reticleInnerMat.color.set(lockStatus === 'locked' ? '#FFFFFF' : mainHex);
+    this.reticleInnerMat.color.set(isLocked ? '#FFFFFF' : mainHex);
+
+    // 4. Position vertical glass contact reticle whenever trajectory strikes the tempered glass
+    if (boardHitPos) {
+      this.glassReticleGroup.visible = true;
+      this.glassReticleGroup.position.set(
+        boardHitPos.x,
+        boardHitPos.y,
+        HOOP.backboardFrontZ + 0.016
+      );
+      const gPulse = lockStatus === 'bank' ? 1.0 + Math.sin(timeNow * 9.0) * 0.12 : 1.0;
+      this.glassReticleGroup.scale.set(gPulse, gPulse, 1);
+      this.glassReticleOuterMat.color.set(mainHex);
+      this.glassReticleInnerMat.color.set(lockStatus === 'bank' ? '#FFFFFF' : mainHex);
+    } else {
+      this.glassReticleGroup.visible = false;
+    }
 
     return lockStatus;
   }
@@ -679,6 +732,11 @@ export class BallVisualAndEffects {
     });
     this.reticleOuterMat.dispose();
     this.reticleInnerMat.dispose();
+    this.glassReticleGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) obj.geometry.dispose();
+    });
+    this.glassReticleOuterMat.dispose();
+    this.glassReticleInnerMat.dispose();
     this.fxMesh.geometry.dispose();
     (this.fxMesh.material as THREE.Material).dispose();
     this.confettiMesh.geometry.dispose();

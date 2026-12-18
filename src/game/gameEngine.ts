@@ -12,13 +12,14 @@ import {
   RIM_BREAKER_SPOTS,
   THREE_POINT_SPOTS,
 } from '../physics/constants.ts';
-import { BallPhysics, solveIdealShotVelocity, type ShotSolution } from '../physics/ballPhysics.ts';
+import { BallPhysics, solveShotToTarget, type ShotSolution } from '../physics/ballPhysics.ts';
 import { ArenaManager } from '../scene/arenas.ts';
 import { HoopAssembly } from '../scene/hoop.ts';
 import { BallVisualAndEffects } from '../scene/effects.ts';
 import { SoundEngine } from '../audio/soundEngine.ts';
 import { InputController, type ShotInputRelease } from './inputController.ts';
 import type {
+  AimTargetMode,
   BallSkinId,
   ControlScheme,
   GameModeId,
@@ -26,6 +27,7 @@ import type {
   GameSnapshot,
   HighScoresMap,
   PersistedSettings,
+  PreviewLockStatus,
   QualityPreset,
   ShotQuality,
   ShotTelemetry,
@@ -42,6 +44,11 @@ const MODE_LABELS: Record<GameModeId, string> = {
   suddendeath: 'STREET SURVIVAL',
   freestyle: 'SHOOTAROUND',
 };
+
+interface ResolvedAimTarget {
+  mode: AimTargetMode;
+  point: THREE.Vector3;
+}
 
 export class GameEngine {
   private readonly renderer: THREE.WebGLRenderer;
@@ -104,7 +111,13 @@ export class GameEngine {
   private shotIdCounter = 0;
   private lastShot: ShotTelemetry | null = null;
   private lastCountdownWhole = -1;
-  private previewLock: 'locked' | 'rim' | 'miss' = 'locked';
+  private previewLock: PreviewLockStatus = 'swish';
+  private aimMode: AimTargetMode = 'rim';
+  private aimTargetPoint = new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ);
+  private aimOffsetXMeters = 0;
+  private lockedChargeTarget: ResolvedAimTarget | null = null;
+  private readonly aimRaycaster = new THREE.Raycaster();
+  private readonly tmpNdc = new THREE.Vector2();
 
   // Slow-mo shatter & camera dynamics
   private slowMoTimer = 0;
@@ -117,7 +130,7 @@ export class GameEngine {
   private titleOrbitAngle = 0.25;
   private lastEmberSpawnTime = 0;
 
-  // Cached ideal ballistic solution for live preview & release
+  // Cached ballistic solution for live preview & release
   private cachedIdeal: ShotSolution | null = null;
   private cachedIdealKey = '';
 
@@ -364,9 +377,9 @@ export class GameEngine {
     this.hoop.resetGlass();
     this.hoop.net.reset();
     this.prepareSpotForCurrentMode(true);
-    this.resetBallToShooter();
-    this.input.setCanShoot(true);
     this.snapCameraBehindShooter();
+    this.resetBallToShooter(true);
+    this.input.setCanShoot(true);
     this.arena.jumbotron.flashBanner('TIP-OFF!', MODE_LABELS[this.settings.mode], 1.8);
     this.emitSnapshot();
   }
@@ -393,7 +406,7 @@ export class GameEngine {
     this.input.setCanShoot(false);
     this.hoop.resetGlass();
     this.prepareSpotForCurrentMode(true);
-    this.resetBallToShooter();
+    this.resetBallToShooter(true);
     this.emitSnapshot();
   }
 
@@ -407,7 +420,8 @@ export class GameEngine {
     this.spotMultiplier = spot.multiplier;
     this.spotIsThree = spot.isThreePointer;
     this.cachedIdealKey = '';
-    this.resetBallToShooter();
+    this.snapCameraBehindShooter();
+    this.resetBallToShooter(true);
     this.emitSnapshot();
   }
 
@@ -528,58 +542,173 @@ export class GameEngine {
     );
   }
 
-  private getIdealSolutionCached(startPos: THREE.Vector3): ShotSolution {
-    const key = `${startPos.x.toFixed(2)}|${startPos.y.toFixed(2)}|${startPos.z.toFixed(2)}|${this.wind.x.toFixed(2)}|${this.wind.z.toFixed(2)}`;
+  private getShotSolutionCached(
+    startPos: THREE.Vector3,
+    target: THREE.Vector3,
+    isBackboard: boolean
+  ): ShotSolution {
+    const key = `${startPos.x.toFixed(2)}|${startPos.y.toFixed(2)}|${startPos.z.toFixed(2)}|${target.x.toFixed(2)}|${target.y.toFixed(2)}|${target.z.toFixed(2)}|${isBackboard ? 1 : 0}|${this.wind.x.toFixed(2)}|${this.wind.z.toFixed(2)}`;
     if (this.cachedIdeal && this.cachedIdealKey === key) {
       return this.cachedIdeal;
     }
-    const target = new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ);
-    this.cachedIdeal = solveIdealShotVelocity(startPos, target, this.wind.x, this.wind.z);
+    this.cachedIdeal = solveShotToTarget(startPos, target, isBackboard, this.wind.x, this.wind.z);
     this.cachedIdealKey = key;
     return this.cachedIdeal;
   }
 
-  private computePerturbedShot(
-    startPos: THREE.Vector3,
-    aimOffsetX: number,
-    powerMultiplier: number
-  ): { velocity: THREE.Vector3; spin: THREE.Vector3; arcPeakMeters: number } {
-    const ideal = this.getIdealSolutionCached(startPos);
+  /**
+   * Resolve exact 3D world aim point from pointer/keyboard NDC via 3-stage raycast:
+   * 1. Horizontal Rim Plane (Y = 3.048) within rim circle
+   * 2. Tempered Glass Backboard Front Face (Z = 1.22) for bank shots
+   * 3. Camera-Facing Vertical Plane through Rim Center for unrestricted free aiming
+   */
+  private resolveCursorAimTarget(): ResolvedAimTarget {
+    const toHoopX = HOOP.rimCenterX - this.shooterX;
+    const toHoopZ = HOOP.rimCenterZ - this.shooterZ;
+    const dist = Math.max(0.5, Math.hypot(toHoopX, toHoopZ));
+    const ux = toHoopX / dist;
+    const uz = toHoopZ / dist;
+    const rightX = -uz;
+    const rightZ = ux;
 
-    // Perpendicular lateral unit vector in XZ plane relative to hoop direction
+    if (this.settings.controlScheme === 'swipe') {
+      const offX = this.input.currentSwipeAimOffsetX;
+      return {
+        mode: 'rim',
+        point: new THREE.Vector3(
+          HOOP.rimCenterX + rightX * offX,
+          HOOP.rimCenterY,
+          HOOP.rimCenterZ + rightZ * offX
+        ),
+      };
+    }
+
+    // Lock 3D target point at charge start so jump-lift camera movement doesn't shift aim mid-charge
+    if (this.input.isCharging && this.lockedChargeTarget) {
+      return {
+        mode: this.lockedChargeTarget.mode,
+        point: this.lockedChargeTarget.point.clone(),
+      };
+    }
+
+    const { x: ndcX, y: ndcY, hasManualAim } = this.input.currentAimNdc;
+    if (!hasManualAim) {
+      return {
+        mode: 'rim',
+        point: new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ),
+      };
+    }
+
+    this.camera.updateMatrixWorld();
+    this.aimRaycaster.setFromCamera(this.tmpNdc.set(ndcX, ndcY), this.camera);
+    const ray = this.aimRaycaster.ray;
+
+    // 1. Horizontal Rim Plane (Y = 3.048) within outer rim silhouette (0.28m)
+    if (Math.abs(ray.direction.y) > 1e-4) {
+      const tRim = (HOOP.rimCenterY - ray.origin.y) / ray.direction.y;
+      if (tRim > 0.2) {
+        const rx = ray.origin.x + ray.direction.x * tRim;
+        const rz = ray.origin.z + ray.direction.z * tRim;
+        if (Math.hypot(rx - HOOP.rimCenterX, rz - HOOP.rimCenterZ) <= 0.28) {
+          return {
+            mode: 'rim',
+            point: new THREE.Vector3(rx, HOOP.rimCenterY, rz),
+          };
+        }
+      }
+    }
+
+    // 2. Tempered Glass Backboard Front Face (Z = 1.22)
+    if (ray.direction.z < -1e-4) {
+      const tBb = (HOOP.backboardFrontZ - ray.origin.z) / ray.direction.z;
+      if (tBb > 0.2) {
+        const bx = ray.origin.x + ray.direction.x * tBb;
+        const by = ray.origin.y + ray.direction.y * tBb;
+        if (
+          Math.abs(bx) <= HOOP.backboardHalfWidth &&
+          by >= HOOP.backboardBottomY &&
+          by <= HOOP.backboardTopY
+        ) {
+          return {
+            mode: 'backboard',
+            point: new THREE.Vector3(bx, by, HOOP.backboardFrontZ + BALL.radius),
+          };
+        }
+      }
+    }
+
+    // 3. Camera-facing vertical plane through rim center (unrestricted free aiming everywhere else)
+    const denom = ray.direction.x * ux + ray.direction.z * uz;
+    if (Math.abs(denom) > 1e-4) {
+      const tPlane =
+        ((HOOP.rimCenterX - ray.origin.x) * ux + (HOOP.rimCenterZ - ray.origin.z) * uz) / denom;
+      if (tPlane > 0.2) {
+        const hx = ray.origin.x + ray.direction.x * tPlane;
+        const hy = ray.origin.y + ray.direction.y * tPlane;
+        const hz = ray.origin.z + ray.direction.z * tPlane;
+
+        const latOff = Math.max(
+          -1.6,
+          Math.min(1.6, (hx - HOOP.rimCenterX) * rightX + (hz - HOOP.rimCenterZ) * rightZ)
+        );
+        const depthOff = Math.max(-0.8, Math.min(0.8, (hy - HOOP.rimCenterY) * 0.55));
+        return {
+          mode: 'free',
+          point: new THREE.Vector3(
+            HOOP.rimCenterX + rightX * latOff + ux * depthOff,
+            HOOP.rimCenterY,
+            HOOP.rimCenterZ + rightZ * latOff + uz * depthOff
+          ),
+        };
+      }
+    }
+
+    return {
+      mode: 'rim',
+      point: new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ),
+    };
+  }
+
+  private computeAimedShot(
+    startPos: THREE.Vector3,
+    aimTarget: ResolvedAimTarget,
+    powerMultiplier: number
+  ): { velocity: THREE.Vector3; spin: THREE.Vector3; arcPeakMeters: number; lateralErrorMeters: number } {
+    const isBackboard = aimTarget.mode === 'backboard';
+    const base = this.getShotSolutionCached(startPos, aimTarget.point, isBackboard);
+
+    const velocity = new THREE.Vector3(
+      base.velocity.x * powerMultiplier,
+      base.velocity.y * (1.0 + (powerMultiplier - 1.0) * 0.72),
+      base.velocity.z * powerMultiplier
+    );
+
     const toHoopX = HOOP.rimCenterX - startPos.x;
     const toHoopZ = HOOP.rimCenterZ - startPos.z;
     const d = Math.max(0.5, Math.hypot(toHoopX, toHoopZ));
     const rightX = -toHoopZ / d;
     const rightZ = toHoopX / d;
-
-    // Aim offset X translates to lateral landing offset at the rim (~aimOffsetX / flightTime)
-    const latVx = (rightX * aimOffsetX) / Math.max(0.65, ideal.flightTime);
-    const latVz = (rightZ * aimOffsetX) / Math.max(0.65, ideal.flightTime);
-
-    const velocity = new THREE.Vector3(
-      ideal.velocity.x * powerMultiplier + latVx,
-      ideal.velocity.y * (0.94 + (powerMultiplier - 1.0) * 0.85 + 0.06),
-      ideal.velocity.z * powerMultiplier + latVz
-    );
-    // Keep powerMultiplier = 1.0 exact! (Notice 0.94 + 0.06 = 1.000)
-    velocity.y = ideal.velocity.y * (1.0 + (powerMultiplier - 1.0) * 0.72);
+    const lateralErrorMeters =
+      (aimTarget.point.x - HOOP.rimCenterX) * rightX +
+      (aimTarget.point.z - HOOP.rimCenterZ) * rightZ;
 
     return {
       velocity,
-      spin: ideal.spin.clone(),
-      arcPeakMeters: ideal.arcPeakMeters,
+      spin: base.spin.clone(),
+      arcPeakMeters: base.arcPeakMeters,
+      lateralErrorMeters,
     };
   }
 
-  private resetBallToShooter(): void {
+  private resetBallToShooter(clearManualAim = false): void {
     this.shotInFlight = false;
     this.shotDeadWaitTimer = 0;
+    this.lockedChargeTarget = null;
     const holdPos = this.getShooterBallHoldPosition();
     this.physics.resetToHeld(holdPos.x, holdPos.y, holdPos.z);
     this.effects.ballMesh.position.copy(holdPos);
     this.effects.ballMesh.quaternion.copy(this.physics.quat);
-    this.input.resetAim();
+    this.input.resetAim(clearManualAim);
     if (this.phase === 'playing') {
       this.input.setCanShoot(!this.hoop.backboardShattered);
     }
@@ -591,9 +720,14 @@ export class GameEngine {
     if (this.phase !== 'playing' || this.shotInFlight || this.hoop.backboardShattered) return;
 
     const startPos = this.getShooterBallHoldPosition();
-    const { velocity, spin, arcPeakMeters } = this.computePerturbedShot(
+    const aimTarget = this.lockedChargeTarget
+      ? { mode: this.lockedChargeTarget.mode, point: this.lockedChargeTarget.point.clone() }
+      : this.resolveCursorAimTarget();
+    this.lockedChargeTarget = null;
+
+    const { velocity, spin, arcPeakMeters, lateralErrorMeters } = this.computeAimedShot(
       startPos,
-      release.aimOffsetX,
+      aimTarget,
       release.powerMultiplier
     );
 
@@ -602,7 +736,7 @@ export class GameEngine {
     this.shotLaunchedWhileTimePositive =
       this.settings.mode === 'freestyle' || this.settings.mode === 'suddendeath' || this.timeRemaining > 0;
     this.shotReleasePct = release.releasePct;
-    this.shotAimErrorMeters = release.aimOffsetX;
+    this.shotAimErrorMeters = release.isSwipe ? release.swipeAimOffsetX : lateralErrorMeters;
     this.shotArcPeakMeters = arcPeakMeters;
     this.shotDistanceMeters = Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
     this.shotWasMoneyBall = this.getCurrentMoneyBallActive();
@@ -1019,6 +1153,22 @@ export class GameEngine {
     );
 
     // 8. Trajectory Preview, Hotspot Marker & 3-Point Rack
+    if (this.phase === 'playing' && !this.shotInFlight) {
+      this.camera.updateMatrixWorld();
+      const rimProj = new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ).project(this.camera);
+      this.input.setDefaultRimNdc(rimProj.x, rimProj.y);
+
+      if (this.input.isCharging) {
+        if (!this.lockedChargeTarget) {
+          this.lockedChargeTarget = this.resolveCursorAimTarget();
+        }
+      } else {
+        this.lockedChargeTarget = null;
+      }
+    } else {
+      this.lockedChargeTarget = null;
+    }
+
     const showPreview =
       this.phase === 'playing' &&
       this.settings.trajectoryPreview &&
@@ -1026,12 +1176,18 @@ export class GameEngine {
       !this.hoop.backboardShattered;
     if (showPreview) {
       const startPos = this.getShooterBallHoldPosition();
+      const aimTarget = this.resolveCursorAimTarget();
+      this.aimMode = aimTarget.mode;
+      this.aimTargetPoint.copy(aimTarget.point);
+
       const powerMult = this.input.getPreviewPowerMultiplier();
-      const preview = this.computePerturbedShot(startPos, this.input.currentAimOffsetX, powerMult);
+      const preview = this.computeAimedShot(startPos, aimTarget, powerMult);
+      this.aimOffsetXMeters = preview.lateralErrorMeters;
+
       const inSweet =
         (this.input.isCharging &&
           Math.abs(this.input.currentMeterValue - this.input.sweetSpotCenter) <= this.input.sweetSpotHalfWidth) ||
-        (this.input.isDraggingSwipe && Math.abs(powerMult - 1.0) <= 0.015);
+        (this.input.isDraggingSwipe && Math.abs(powerMult - 1.0) <= 0.02);
       this.previewLock = this.effects.updateTrajectoryPreview(
         true,
         startPos,
@@ -1102,8 +1258,8 @@ export class GameEngine {
       ? Math.min(BALL.jumpLiftMeters, (this.input.currentMeterValue / 0.78) * BALL.jumpLiftMeters)
       : this.releaseJumpLift;
 
-    const swayX = Math.sin(timeSec * 1.1) * 0.025;
-    const swayY = Math.cos(timeSec * 1.55) * 0.016;
+    const swayX = Math.sin(timeSec * 1.1) * 0.02;
+    const swayY = Math.cos(timeSec * 1.55) * 0.014;
 
     let camX = this.shooterX - ux * backDist + rightX * 0.1 + swayX;
     const camY = 2.38 + lift * 0.72 + swayY;
@@ -1113,8 +1269,9 @@ export class GameEngine {
     camX = Math.max(-7.95, Math.min(7.95, camX));
     camZ = Math.max(0.5, Math.min(14.6, camZ));
 
+    // Keep lookAt steady at rim center so cursor aiming stays 1:1 with backboard & rim
     const lookAt = new THREE.Vector3(
-      HOOP.rimCenterX + this.input.currentAimOffsetX * 0.35,
+      HOOP.rimCenterX,
       3.04 + lift * 0.12,
       HOOP.rimCenterZ
     );
@@ -1226,9 +1383,11 @@ export class GameEngine {
       meterCharging: this.input.isCharging,
       isDraggingSwipe: this.input.isDraggingSwipe,
       previewLock: this.previewLock,
+      aimMode: this.aimMode,
+      aimTargetY: this.aimTargetPoint.y,
       sweetSpotCenter: this.input.sweetSpotCenter,
       sweetSpotHalfWidth: this.input.sweetSpotHalfWidth,
-      aimOffsetX: this.input.currentAimOffsetX,
+      aimOffsetX: Math.max(-this.input.maxAimOffsetX, Math.min(this.input.maxAimOffsetX, this.aimOffsetXMeters)),
       maxAimOffsetX: this.input.maxAimOffsetX,
 
       wind: { ...this.wind },

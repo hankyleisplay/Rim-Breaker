@@ -62,7 +62,7 @@ export const BALL = {
   radius: 0.1213,
   massKg: 0.6237,
   floorRestitution: 0.76,
-  backboardRestitution: 0.64,
+  backboardRestitution: 0.56,
   rimRestitution: 0.56,
   airDragCoeff: 0.022, // quadratic drag acceleration factor (1/m)
   magnusCoeff: 0.0052, // realistic subtle lift from backspin

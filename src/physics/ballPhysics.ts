@@ -24,12 +24,54 @@ export interface ShotSolution {
 }
 
 /**
- * Compute ideal backspin axis & initial velocity (including drag + Magnus lift + wind)
- * so aimOffset = 0, powerError = 0 produces a dead-center swish from anywhere on court.
+ * Shared tempered-glass bounce physics used identically by both BallPhysics and TrajectoryPreview.
+ * Combines normal restitution (0.50), rubber-on-glass tangential friction, and backspin downward kiss.
  */
-export function solveIdealShotVelocity(
+export function applyBackboardBounce(
+  vel: THREE.Vector3,
+  spin: THREE.Vector3,
+  normal: THREE.Vector3
+): void {
+  const vn = vel.dot(normal);
+  if (vn >= 0) return;
+
+  // Separate normal & tangential components prior to bounce
+  const vxN = normal.x * vn;
+  const vyN = normal.y * vn;
+  const vzN = normal.z * vn;
+
+  const vtx = vel.x - vxN;
+  const vty = vel.y - vyN;
+  const vtz = vel.z - vzN;
+
+  // Normal rebound + tangential leather-on-glass grip
+  const refl = -BALL.backboardRestitution * vn;
+  vel.x = normal.x * refl + vtx * 0.74;
+  vel.y = normal.y * refl + vty * 0.76;
+  vel.z = normal.z * refl + vtz * 0.74;
+
+  // Backspin downward friction kick at contact point r = -R_ball * normal
+  const rx = -BALL.radius * normal.x;
+  const ry = -BALL.radius * normal.y;
+  const rz = -BALL.radius * normal.z;
+  // vSurf = spin x r
+  const surfVy = spin.z * rx - spin.x * rz;
+  const spinKickY = Math.max(-0.28, Math.min(0.32, surfVy * 0.14));
+  vel.y -= spinKickY;
+  void ry;
+
+  spin.multiplyScalar(0.55);
+}
+
+/**
+ * Compute initial velocity & backspin under full drag + Magnus + wind to hit any 3D target:
+ * - isBackboardTarget = false: arcs cleanly down through (tx, ty, tz)
+ * - isBackboardTarget = true: strikes tempered glass point (gx, gy, gz) on a natural bank-shot arc
+ */
+export function solveShotToTarget(
   startPos: THREE.Vector3,
   targetPos: THREE.Vector3,
+  isBackboardTarget: boolean,
   windX: number,
   windZ: number
 ): ShotSolution {
@@ -39,8 +81,97 @@ export function solveIdealShotVelocity(
   const ux = dx / horizDist;
   const uz = dz / horizDist;
 
-  // Optimal NBA arc peak scales with distance for 46-52 deg entry angle while staying inside camera view
-  const desiredPeakY = Math.max(startPos.y + 0.72, 3.92 + Math.min(1.65, horizDist * 0.115));
+  // Backspin axis: u x +Y = (-uz, 0, ux), rate ~ 16 rad/s (~2.5 rev/s)
+  const spinRate = 16.0;
+  const spin = new THREE.Vector3(-uz * spinRate, 0, ux * spinRate);
+
+  const simPos = new THREE.Vector3();
+  const simVel = new THREE.Vector3();
+  const cross = new THREE.Vector3();
+  const dtSim = 1 / 120;
+
+  if (isBackboardTarget) {
+    // Authentic bank-shot arc: hits the glass just past apex so rebound drops softly into rim center
+    const desiredPeakY = Math.max(
+      targetPos.y + 0.12,
+      startPos.y + 0.35,
+      targetPos.y + Math.min(0.32, horizDist * 0.028)
+    );
+    const hUp = Math.max(0.28, desiredPeakY - startPos.y);
+    const hDown = Math.max(0.18, desiredPeakY - targetPos.y);
+    const vyUp = Math.sqrt(2 * PHYSICS.gravity * hUp);
+    const tDesired = vyUp / PHYSICS.gravity + Math.sqrt((2 * hDown) / PHYSICS.gravity);
+
+    const vGuess = new THREE.Vector3(dx / tDesired, vyUp, dz / tDesired);
+    let finalFlightTime = tDesired;
+    let finalPeakY = desiredPeakY;
+
+    for (let iter = 0; iter < 8; iter++) {
+      simPos.copy(startPos);
+      simVel.copy(vGuess);
+      let peakY = startPos.y;
+      let hitBoard = false;
+      let hitX = targetPos.x;
+      let hitY = targetPos.y;
+      let tHit = tDesired;
+
+      for (let step = 0; step < 320; step++) {
+        const prevX = simPos.x;
+        const prevY = simPos.y;
+        const prevZ = simPos.z;
+
+        const relVx = simVel.x - windX;
+        const relVy = simVel.y;
+        const relVz = simVel.z - windZ;
+        const speed = Math.hypot(relVx, relVy, relVz);
+        const drag = BALL.airDragCoeff * speed;
+        cross.crossVectors(spin, simVel).multiplyScalar(BALL.magnusCoeff);
+
+        simVel.x += (-drag * relVx + cross.x) * dtSim;
+        simVel.y += (-PHYSICS.gravity - drag * relVy + cross.y) * dtSim;
+        simVel.z += (-drag * relVz + cross.z) * dtSim;
+
+        simPos.addScaledVector(simVel, dtSim);
+        if (simPos.y > peakY) peakY = simPos.y;
+
+        if (simVel.z < 0 && prevZ >= targetPos.z && simPos.z <= targetPos.z) {
+          const frac = (prevZ - targetPos.z) / Math.max(1e-6, prevZ - simPos.z);
+          hitX = prevX + (simPos.x - prevX) * frac;
+          hitY = prevY + (simPos.y - prevY) * frac;
+          tHit = (step + frac) * dtSim;
+          hitBoard = true;
+          break;
+        }
+        if (simPos.y < 0.2) break;
+      }
+
+      finalPeakY = peakY;
+      if (hitBoard) {
+        finalFlightTime = tHit;
+        vGuess.x += ((targetPos.x - hitX) / tHit) * 0.90;
+        vGuess.y += ((targetPos.y - hitY) / tHit) * 0.90;
+        const timeAdj = Math.max(-0.25, Math.min(0.25, (tHit / tDesired - 1) * 0.65));
+        vGuess.z *= 1 + timeAdj;
+      } else {
+        vGuess.y += 0.45;
+        vGuess.z *= 1.12;
+      }
+    }
+
+    return {
+      velocity: vGuess,
+      spin,
+      flightTime: finalFlightTime,
+      arcPeakMeters: finalPeakY,
+    };
+  }
+
+  // Rim / Free Target: arc down cleanly through targetPos
+  const desiredPeakY = Math.max(
+    targetPos.y + 0.65,
+    startPos.y + 0.72,
+    3.92 + Math.min(1.65, horizDist * 0.115)
+  );
   const hUp = Math.max(0.35, desiredPeakY - startPos.y);
   const hDown = Math.max(0.35, desiredPeakY - targetPos.y);
 
@@ -49,20 +180,10 @@ export function solveIdealShotVelocity(
   const tDown = Math.sqrt((2 * hDown) / PHYSICS.gravity);
   const tEst = tUp + tDown;
 
-  // Backspin axis: u x +Y = (-uz, 0, ux), rate ~ 16 rad/s (~2.5 rev/s)
-  const spinRate = 16.0;
-  const spin = new THREE.Vector3(-uz * spinRate, 0, ux * spinRate);
-
   const vGuess = new THREE.Vector3(dx / tEst, vyUp, dz / tEst);
-  const simPos = new THREE.Vector3();
-  const simVel = new THREE.Vector3();
-  const cross = new THREE.Vector3();
-  const dtSim = 1 / 120;
-
   let finalFlightTime = tEst;
   let finalPeakY = desiredPeakY;
 
-  // 6-iteration closed-loop shooting calibration under full drag + Magnus + wind
   for (let iter = 0; iter < 6; iter++) {
     simPos.copy(startPos);
     simVel.copy(vGuess);
@@ -119,6 +240,18 @@ export function solveIdealShotVelocity(
     flightTime: finalFlightTime,
     arcPeakMeters: finalPeakY,
   };
+}
+
+/**
+ * Convenience wrapper for direct rim swish solution
+ */
+export function solveIdealShotVelocity(
+  startPos: THREE.Vector3,
+  targetPos: THREE.Vector3,
+  windX: number,
+  windZ: number
+): ShotSolution {
+  return solveShotToTarget(startPos, targetPos, false, windX, windZ);
 }
 
 export class BallPhysics {
@@ -297,34 +430,40 @@ export class BallPhysics {
     }
 
     // 6. Dual-Plane Score & Swish Detector
-    if (!this.scoredThisShot && this.vel.y < 0) {
-      const radialDist = Math.hypot(this.pos.x - HOOP.rimCenterX, this.pos.z - HOOP.rimCenterZ);
-      // Upper plane crossing (Y = 3.048)
-      if (!this.enteredUpperRim && prevY >= HOOP.rimCenterY && this.pos.y <= HOOP.rimCenterY) {
-        if (radialDist < HOOP.rimInnerRadius - 0.015) {
-          this.enteredUpperRim = true;
-          this.entryPos.copy(this.pos);
-          this.entryVel.copy(this.vel);
-          this.entryAngleDeg =
-            (Math.atan2(-this.vel.y, Math.max(1e-4, Math.hypot(this.vel.x, this.vel.z))) * 180) / Math.PI;
-        }
+    if (!this.scoredThisShot) {
+      if (this.enteredUpperRim && this.pos.y > HOOP.rimCenterY + 0.12 && this.vel.y > 0) {
+        this.enteredUpperRim = false;
       }
 
-      // Confirmation lower plane crossing (Y = 2.86)
-      if (this.enteredUpperRim && prevY >= 2.86 && this.pos.y <= 2.86) {
-        if (radialDist < HOOP.rimInnerRadius + 0.03) {
-          this.scoredThisShot = true;
-          const isSwish = this.rimTouches === 0 && !this.hitBackboard;
-          const isBankShot = this.hitBackboard;
-          callbacks.onScore({
-            isSwish,
-            isBankShot,
-            entryAngleDeg: this.entryAngleDeg,
-            entryPos: this.entryPos.clone(),
-            entryVel: this.entryVel.clone(),
-          });
-        } else {
-          this.enteredUpperRim = false;
+      if (this.vel.y < 0) {
+        const radialDist = Math.hypot(this.pos.x - HOOP.rimCenterX, this.pos.z - HOOP.rimCenterZ);
+        // Upper plane crossing (Y = 3.048)
+        if (!this.enteredUpperRim && prevY >= HOOP.rimCenterY && this.pos.y <= HOOP.rimCenterY) {
+          if (radialDist < HOOP.rimInnerRadius - 0.015) {
+            this.enteredUpperRim = true;
+            this.entryPos.copy(this.pos);
+            this.entryVel.copy(this.vel);
+            this.entryAngleDeg =
+              (Math.atan2(-this.vel.y, Math.max(1e-4, Math.hypot(this.vel.x, this.vel.z))) * 180) / Math.PI;
+          }
+        }
+
+        // Confirmation lower plane crossing (Y = 2.86)
+        if (this.enteredUpperRim && prevY >= 2.86 && this.pos.y <= 2.86) {
+          if (radialDist < HOOP.rimInnerRadius + 0.03) {
+            this.scoredThisShot = true;
+            const isSwish = this.rimTouches === 0 && !this.hitBackboard;
+            const isBankShot = this.hitBackboard;
+            callbacks.onScore({
+              isSwish,
+              isBankShot,
+              entryAngleDeg: this.entryAngleDeg,
+              entryPos: this.entryPos.clone(),
+              entryVel: this.entryVel.clone(),
+            });
+          } else {
+            this.enteredUpperRim = false;
+          }
         }
       }
     }
@@ -471,21 +610,33 @@ export class BallPhysics {
     const minZ = HOOP.backboardFrontZ - HOOP.backboardThickness;
     const maxZ = HOOP.backboardFrontZ;
 
-    this.collideAABB(minX, maxX, minY, maxY, minZ, maxZ, BALL.backboardRestitution, (speed, cPos, normal) => {
-      this.hitBackboard = true;
-      const inSquare =
-        normal.z > 0.7 &&
-        Math.abs(cPos.x) <= HOOP.shooterSquareHalfWidth + 0.04 &&
-        cPos.y >= HOOP.shooterSquareBottomY - 0.04 &&
-        cPos.y <= HOOP.shooterSquareTopY + 0.04;
-      if (inSquare) {
-        this.hitShooterSquare = true;
+    this.collideAABB(
+      minX,
+      maxX,
+      minY,
+      maxY,
+      minZ,
+      maxZ,
+      BALL.backboardRestitution,
+      (speed, cPos, normal) => {
+        this.hitBackboard = true;
+        const inSquare =
+          normal.z > 0.7 &&
+          Math.abs(cPos.x) <= HOOP.shooterSquareHalfWidth + 0.04 &&
+          cPos.y >= HOOP.shooterSquareBottomY - 0.04 &&
+          cPos.y <= HOOP.shooterSquareTopY + 0.04;
+        if (inSquare) {
+          this.hitShooterSquare = true;
+        }
+        if (this.hitCooldown <= 0 && speed > 0.85) {
+          this.hitCooldown = 0.06;
+          callbacks.onBackboardHit(speed, cPos, inSquare);
+        }
+      },
+      (normal) => {
+        applyBackboardBounce(this.vel, this.spin, normal);
       }
-      if (this.hitCooldown <= 0 && speed > 0.85) {
-        this.hitCooldown = 0.06;
-        callbacks.onBackboardHit(speed, cPos, inSquare);
-      }
-    });
+    );
 
     // Shot clock housing atop backboard: X in [-0.34, 0.34], Y in [3.97, 4.42], Z in [1.08, 1.24]
     this.collideAABB(-0.34, 0.34, HOOP.backboardTopY, HOOP.backboardTopY + 0.44, 1.08, 1.24, 0.55);
@@ -516,7 +667,8 @@ export class BallPhysics {
     minZ: number,
     maxZ: number,
     restitution: number,
-    onHit?: (impactSpeed: number, contactPos: THREE.Vector3, normal: THREE.Vector3) => void
+    onHit?: (impactSpeed: number, contactPos: THREE.Vector3, normal: THREE.Vector3) => void,
+    customBounce?: (normal: THREE.Vector3) => void
   ): void {
     const cx = Math.max(minX, Math.min(maxX, this.pos.x));
     const cy = Math.max(minY, Math.min(maxY, this.pos.y));
@@ -540,16 +692,20 @@ export class BallPhysics {
 
     const vn = this.vel.x * nx + this.vel.y * ny + this.vel.z * nz;
     if (vn < 0) {
-      this.vel.x -= (1 + restitution) * vn * nx;
-      this.vel.y -= (1 + restitution) * vn * ny;
-      this.vel.z -= (1 + restitution) * vn * nz;
-      // Slight spin transfer on glass/metal
-      this.vel.x *= 0.94;
-      this.vel.y *= 0.94;
-      this.vel.z *= 0.94;
+      const normal = new THREE.Vector3(nx, ny, nz);
+      if (customBounce) {
+        customBounce(normal);
+      } else {
+        this.vel.x -= (1 + restitution) * vn * nx;
+        this.vel.y -= (1 + restitution) * vn * ny;
+        this.vel.z -= (1 + restitution) * vn * nz;
+        this.vel.x *= 0.94;
+        this.vel.y *= 0.94;
+        this.vel.z *= 0.94;
+      }
 
       if (onHit) {
-        onHit(-vn, new THREE.Vector3(cx, cy, cz), new THREE.Vector3(nx, ny, nz));
+        onHit(-vn, new THREE.Vector3(cx, cy, cz), normal);
       }
     }
   }

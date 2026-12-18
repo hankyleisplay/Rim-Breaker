@@ -12,6 +12,10 @@ export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
 export type ShotQuality = 'perfect' | 'great' | 'good' | 'early' | 'late';
 
+export type PreviewLockStatus = 'swish' | 'bank' | 'rim' | 'miss';
+
+export type AimTargetMode = 'rim' | 'backboard' | 'free';
+
 export interface CourtSpot {
   id: string;
   label: string;
@@ -90,7 +94,9 @@ export interface GameSnapshot {
   meterValue: number;
   meterCharging: boolean;
   isDraggingSwipe: boolean;
-  previewLock: 'locked' | 'rim' | 'miss';
+  previewLock: PreviewLockStatus;
+  aimMode: AimTargetMode;
+  aimTargetY: number;
   sweetSpotCenter: number;
   sweetSpotHalfWidth: number;
   aimOffsetX: number;

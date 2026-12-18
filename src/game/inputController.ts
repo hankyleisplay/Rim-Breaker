@@ -1,9 +1,10 @@
 import type { ControlScheme, GameModeId } from '../types.ts';
 
 export interface ShotInputRelease {
-  aimOffsetX: number;
-  powerMultiplier: number; // 1.0 = ideal power
-  releasePct: number; // 0..1.15 for HUD meter feedback
+  isSwipe: boolean;
+  swipeAimOffsetX: number;
+  powerMultiplier: number; // 1.0 = exact target power
+  releasePct: number; // 0..1.12 for HUD meter feedback
 }
 
 export interface MovementVector {
@@ -11,7 +12,7 @@ export interface MovementVector {
   z: number;
 }
 
-const CHARGE_RATE_PER_SEC = 0.84; // reaches sweetSpotCenter (0.78) at ~905ms
+const CHARGE_RATE_PER_SEC = 0.86; // reaches sweetSpotCenter (0.78) at ~885ms
 
 export class InputController {
   private readonly canvas: HTMLCanvasElement;
@@ -21,17 +22,23 @@ export class InputController {
   private aimAssist = true;
   private canShoot = false;
 
+  // Free 2D Normalized Device Coordinates (-1..+1) for 3D raycast aiming
+  private pointerNdcX = 0;
+  private pointerNdcY = 0.05;
+  private defaultNdcX = 0;
+  private defaultNdcY = 0.05;
+  private hasManualAim = false;
+
   // Meter state
   private charging = false;
   private chargeStartMs = 0;
   private meterVal = 0;
   readonly sweetSpotCenter = 0.78;
-  private aimOffsetX = 0;
-  private keyboardAimUsed = false;
 
-  // Drag / Swipe state
+  // Swipe / Drag-Aim state
   private swipeStartX = 0;
   private swipeStartY = 0;
+  private swipeAimOffsetX = 0;
   private swipePowerMult = 1.0;
   private swipeReleasePct = 0.78;
   private pointerDown = false;
@@ -64,6 +71,12 @@ export class InputController {
   }
 
   setConfig(scheme: ControlScheme, mode: GameModeId, aimAssist: boolean): void {
+    if (this.scheme !== scheme) {
+      this.swipeAimOffsetX = 0;
+      this.swipePowerMult = 1.0;
+      this.charging = false;
+      this.meterVal = 0;
+    }
     this.scheme = scheme;
     this.mode = mode;
     this.aimAssist = aimAssist;
@@ -78,21 +91,34 @@ export class InputController {
     }
   }
 
-  resetAim(): void {
-    this.aimOffsetX = 0;
-    this.keyboardAimUsed = false;
+  setDefaultRimNdc(ndcX: number, ndcY: number): void {
+    this.defaultNdcX = ndcX;
+    this.defaultNdcY = ndcY;
+    if (!this.hasManualAim) {
+      this.pointerNdcX = ndcX;
+      this.pointerNdcY = ndcY;
+    }
+  }
+
+  resetAim(clearManualAim = false): void {
     this.charging = false;
     this.meterVal = 0;
+    this.swipeAimOffsetX = 0;
     this.swipePowerMult = 1.0;
     this.swipeReleasePct = this.sweetSpotCenter;
+    if (clearManualAim) {
+      this.hasManualAim = false;
+      this.pointerNdcX = this.defaultNdcX;
+      this.pointerNdcY = this.defaultNdcY;
+    }
   }
 
   get maxAimOffsetX(): number {
-    return this.aimAssist ? 0.34 : 0.62;
+    return this.scheme === 'swipe' ? 1.15 : 1.0;
   }
 
   get sweetSpotHalfWidth(): number {
-    return this.aimAssist ? 0.088 : 0.052;
+    return this.aimAssist ? 0.072 : 0.045;
   }
 
   get isCharging(): boolean {
@@ -107,20 +133,26 @@ export class InputController {
     return this.meterVal;
   }
 
-  get currentAimOffsetX(): number {
-    return this.aimOffsetX;
+  get currentAimNdc(): { x: number; y: number; hasManualAim: boolean } {
+    return {
+      x: this.pointerNdcX,
+      y: this.pointerNdcY,
+      hasManualAim: this.hasManualAim,
+    };
   }
 
+  get currentSwipeAimOffsetX(): number {
+    return this.swipeAimOffsetX;
+  }
+
+  /**
+   * Honest linear power curve — releasing at sweetSpotCenter = 1.0 hits the exact 3D aimed point,
+   * while early/late visibly shifts arc depth short or deeper onto the glass.
+   */
   computePowerMultiplier(releasePct: number): number {
     const err = releasePct - this.sweetSpotCenter;
-    const hw = this.sweetSpotHalfWidth;
-    if (Math.abs(err) <= hw) {
-      // Generous sweet-spot plateau so anywhere inside Gold Zone is a clean make
-      return 1.0 + (err / hw) * 0.008;
-    }
-    const excess = err - Math.sign(err) * hw;
-    const slope = this.aimAssist ? 0.22 : 0.30;
-    return Math.max(0.76, Math.min(1.22, 1.0 + Math.sign(err) * 0.008 + excess * slope));
+    const slope = this.aimAssist ? 0.16 : 0.24;
+    return Math.max(0.76, Math.min(1.24, 1.0 + err * slope));
   }
 
   getPreviewPowerMultiplier(): number {
@@ -147,21 +179,28 @@ export class InputController {
   }
 
   update(dt: number): void {
-    // Keyboard lateral aim adjustment in non-freestyle modes (or Q/E anytime)
-    if (this.canShoot && !this.charging) {
-      let aimKey = 0;
-      if (this.keysDown.has('KeyQ')) aimKey -= 1;
-      if (this.keysDown.has('KeyE')) aimKey += 1;
+    // 2D keyboard fine-aim (Q/E/R/F anytime, or WASD/Arrows in non-freestyle modes)
+    if (this.canShoot && !this.charging && this.scheme === 'meter') {
+      let ax = 0;
+      let ay = 0;
+      if (this.keysDown.has('KeyQ')) ax -= 1;
+      if (this.keysDown.has('KeyE')) ax += 1;
+      if (this.keysDown.has('KeyR')) ay += 1;
+      if (this.keysDown.has('KeyF')) ay -= 1;
       if (this.mode !== 'freestyle') {
-        if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) aimKey -= 1;
-        if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) aimKey += 1;
+        if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) ax -= 1;
+        if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) ax += 1;
+        if (this.keysDown.has('KeyW') || this.keysDown.has('ArrowUp')) ay += 1;
+        if (this.keysDown.has('KeyS') || this.keysDown.has('ArrowDown')) ay -= 1;
       }
-      if (aimKey !== 0) {
-        this.keyboardAimUsed = true;
-        this.aimOffsetX = Math.max(
-          -this.maxAimOffsetX,
-          Math.min(this.maxAimOffsetX, this.aimOffsetX + aimKey * dt * 0.68)
-        );
+      if (ax !== 0 || ay !== 0) {
+        if (!this.hasManualAim) {
+          this.pointerNdcX = this.defaultNdcX;
+          this.pointerNdcY = this.defaultNdcY;
+          this.hasManualAim = true;
+        }
+        this.pointerNdcX = Math.max(-0.92, Math.min(0.92, this.pointerNdcX + ax * dt * 0.52));
+        this.pointerNdcY = Math.max(-0.85, Math.min(0.92, this.pointerNdcY + ay * dt * 0.52));
       }
     }
 
@@ -175,14 +214,14 @@ export class InputController {
     }
   }
 
-  private mapPointerToAimOffset(clientX: number): number {
+  private updateNdcFromClient(clientX: number, clientY: number): void {
     const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0) return 0;
-    const normX = (clientX - rect.left) / rect.width - 0.5;
-    const deadzone = this.aimAssist ? 0.18 : 0.04;
-    if (Math.abs(normX) <= deadzone) return 0;
-    const adjusted = (normX - Math.sign(normX) * deadzone) / (0.5 - deadzone);
-    return Math.max(-this.maxAimOffsetX, Math.min(this.maxAimOffsetX, adjusted * this.maxAimOffsetX));
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+    this.pointerNdcX = Math.max(-0.98, Math.min(0.98, nx));
+    this.pointerNdcY = Math.max(-0.95, Math.min(0.95, ny));
+    this.hasManualAim = true;
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
@@ -193,13 +232,13 @@ export class InputController {
     this.pointerDown = true;
     this.swipeStartX = e.clientX;
     this.swipeStartY = e.clientY;
+    this.swipeAimOffsetX = 0;
     this.swipePowerMult = 1.0;
     this.swipeReleasePct = this.sweetSpotCenter;
 
     if (this.scheme === 'meter') {
-      if (!this.keyboardAimUsed) {
-        this.aimOffsetX = this.mapPointerToAimOffset(e.clientX);
-      }
+      // Update aim point to clicked cursor location, then lock it during charge
+      this.updateNdcFromClient(e.clientX, e.clientY);
       this.charging = true;
       this.chargeStartMs = performance.now();
       this.meterVal = 0.02;
@@ -212,18 +251,18 @@ export class InputController {
     if (rect.width <= 0) return;
 
     if (this.scheme === 'meter') {
-      this.keyboardAimUsed = false;
-      this.aimOffsetX = this.mapPointerToAimOffset(e.clientX);
+      // Lock aim point while charging so click jitter never throws off your shot
+      if (!this.charging) {
+        this.updateNdcFromClient(e.clientX, e.clientY);
+      }
     } else if (this.pointerDown) {
       const dxNorm = (e.clientX - this.swipeStartX) / Math.max(240, rect.width);
-      this.aimOffsetX = Math.max(
-        -this.maxAimOffsetX,
-        Math.min(this.maxAimOffsetX, dxNorm * 1.45)
-      );
+      this.swipeAimOffsetX = Math.max(-1.15, Math.min(1.15, dxNorm * 2.1));
+
       const dragDistY = Math.abs(e.clientY - this.swipeStartY);
-      const t = Math.max(0, Math.min(1, (dragDistY - 30) / 230));
-      // 145px drag (t = 0.50) => 1.000 ideal power
-      this.swipePowerMult = 0.82 + t * 0.36;
+      const t = Math.max(0, Math.min(1, (dragDistY - 30) / 220));
+      // Sweeps freely from 0.74 (short) -> 1.00 (at 140px) -> 1.26 (deep bank shot)
+      this.swipePowerMult = 0.74 + t * 0.52;
       this.swipeReleasePct = Math.max(
         0.15,
         Math.min(1.12, this.sweetSpotCenter + (this.swipePowerMult - 1.0) / 0.22)
@@ -252,7 +291,8 @@ export class InputController {
       if (dragDistY < 28) return;
 
       this.onShotCallback({
-        aimOffsetX: this.aimOffsetX,
+        isSwipe: true,
+        swipeAimOffsetX: this.swipeAimOffsetX,
         powerMultiplier: this.swipePowerMult,
         releasePct: this.swipeReleasePct,
       });
@@ -307,7 +347,8 @@ export class InputController {
     this.meterVal = 0;
 
     this.onShotCallback({
-      aimOffsetX: this.aimOffsetX,
+      isSwipe: false,
+      swipeAimOffsetX: 0,
       powerMultiplier: this.computePowerMultiplier(releasePct),
       releasePct,
     });

@@ -476,9 +476,14 @@ body,
   background: #38e58c;
 }
 
-.aim-lock-dot.locked {
+.aim-lock-dot.swish {
   background: #38e58c;
   box-shadow: 0 0 8px rgba(56, 229, 140, 0.7);
+}
+
+.aim-lock-dot.bank {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
 }
 
 .aim-lock-dot.rim {

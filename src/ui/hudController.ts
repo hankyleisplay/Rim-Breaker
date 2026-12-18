@@ -299,19 +299,30 @@ export class HudController {
       this.meterFillArc.setAttribute('d', describeArc(90, 90, 68, 0, Math.max(0.01, prog)));
 
       const inSweet = Math.abs(snap.meterValue - snap.sweetSpotCenter) <= snap.sweetSpotHalfWidth;
-      this.meterFillArc.setAttribute('stroke', inSweet && snap.previewLock === 'locked' ? '#38E58C' : inSweet ? '#FFCA5F' : '#F7F5F0');
+      const fillStroke =
+        snap.previewLock === 'bank'
+          ? '#38BDF8'
+          : inSweet && snap.previewLock === 'swish'
+            ? '#38E58C'
+            : inSweet
+              ? '#FFCA5F'
+              : '#F7F5F0';
+      this.meterFillArc.setAttribute('stroke', fillStroke);
       const [nx, ny] = arcPoint(90, 90, 68, prog);
       this.meterNeedle.setAttribute('cx', nx.toFixed(1));
       this.meterNeedle.setAttribute('cy', ny.toFixed(1));
       this.meterNeedle.setAttribute('fill', inSweet ? '#FFCA5F' : '#F7F5F0');
-      if (inSweet && snap.previewLock === 'locked') {
-        this.meterLabel.textContent = '已鎖定籃框 • 放開空心入網!';
+      if (snap.previewLock === 'bank' && inSweet) {
+        this.meterLabel.textContent = '打板鎖定 BANK SHOT • 放開擦板入網!';
+        this.meterLabel.style.color = '#7DD3FC';
+      } else if (snap.previewLock === 'swish' && inSweet) {
+        this.meterLabel.textContent = '空心鎖定 SWISH • 放開空心入網!';
         this.meterLabel.style.color = '#38E58C';
       } else if (inSweet) {
-        this.meterLabel.textContent = 'PERFECT 區間 • 注意方向微調!';
+        this.meterLabel.textContent = '金色甜區 • 依預測弧線放開出手!';
         this.meterLabel.style.color = '#FFCA5F';
       } else {
-        this.meterLabel.textContent = '對準金色區間與籃框落點放開';
+        this.meterLabel.textContent = '對準金色區間放開 • 看準預測線落點';
         this.meterLabel.style.color = '#FFCA5F';
       }
 
@@ -327,20 +338,27 @@ export class HudController {
       this.aimLockDot.className = `aim-lock-dot ${snap.previewLock}`;
       if (snap.controlScheme === 'swipe') {
         if (snap.isDraggingSwipe) {
-          this.aimPromptText.textContent =
-            snap.previewLock === 'locked'
-              ? '已鎖定籃框 • 放開立即空心出手!'
-              : '上下拖曳調力度 • 左右移動把落點圈對準籃框中心';
+          if (snap.previewLock === 'bank') {
+            this.aimPromptText.textContent = '打板鎖定 BANK SHOT • 放開立即擦板入網!';
+          } else if (snap.previewLock === 'swish') {
+            this.aimPromptText.textContent = '空心鎖定 SWISH • 放開立即空心入網!';
+          } else {
+            this.aimPromptText.textContent = '自由拖曳調力度與方向 • 讓預測線進框或打板反彈進框';
+          }
         } else {
-          this.aimPromptText.textContent = '按住並上下拖曳調整拋物線力度 • 把落點圈對準籃框放開';
+          this.aimPromptText.textContent = '按住並自由拖曳控制方向與力度 • 拉深可打出擦板進球';
         }
-      } else if (snap.previewLock === 'locked') {
+      } else if (snap.previewLock === 'bank') {
+        this.aimPromptText.textContent = '打板鎖定 BANK SHOT • 按住左鍵/空白鍵蓄力並在金色區放開';
+      } else if (snap.previewLock === 'swish') {
         this.aimPromptText.textContent =
           snap.mode === 'freestyle'
-            ? '已鎖定籃框 • WASD 移動 • 按住左鍵或空白鍵蓄力並在金色區放開'
-            : '已鎖定籃框 • 按住左鍵或空白鍵蓄力並在金色區放開';
+            ? '空心鎖定 SWISH • WASD 移動 • 滑鼠移至白框可打板 • 按住蓄力投籃'
+            : '空心鎖定 SWISH • 滑鼠自由瞄準籃框或白框 • 按住左鍵/空白鍵蓄力';
+      } else if (snap.previewLock === 'rim') {
+        this.aimPromptText.textContent = '擦框邊緣 • 微調鼠標對準籃框中心或玻璃白框打板';
       } else {
-        this.aimPromptText.textContent = '方向偏移 • 往中央移動滑鼠或 A/D 將預測圈對準籃框中心';
+        this.aimPromptText.textContent = '自由瞄準 • 將鼠標移向籃框空心或白框處打板';
       }
     }
 
