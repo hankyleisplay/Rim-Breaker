@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>RIM-BREAKER | 3D 職業級籃球投籃大賽</title>
+  <title>RIM-BREAKER | 3D 職業級籃球 3v3 與投籃大賽</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23d95f18' stroke='%2311151d' stroke-width='4'/%3E%3Cpath d='M2 32h60M32 2v60M12 10c14 14 14 30 0 44M52 10c-14 14-14 30 0 44' fill='none' stroke='%2311151d' stroke-width='3.5'/%3E%3C/svg%3E" />
-  <meta name="description" content="RIM-BREAKER 是一款具備真實 240Hz 球體物理、即時 Verlet 球網與破框碎裂特效的高畫質 3D WebGL 籃球遊戲。" />
-  <script type="module" crossorigin src="./assets/index-De3TTvEw.js"></script>
-  <link rel="modulepreload" crossorigin href="./assets/three-BGGdfq9a.js">
-  <link rel="stylesheet" crossorigin href="./assets/index-B7ay-7jS.css">
+  <meta name="description" content="RIM-BREAKER 是一款具備 6 名立體骨骼球員 3v3 半場比賽、純蓄力精準出手、240Hz 球體物理與破框碎裂特效的高畫質 3D WebGL 籃球遊戲。" />
+  <script type="module" crossorigin src="./assets/index-D4qpGY50.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/three-jA82qF1g.js">
+  <link rel="stylesheet" crossorigin href="./assets/index-BpKYimXQ.css">
 </head>
 <body>
   <div id="app">
@@ -16,8 +16,8 @@
 
     <!-- In-Game Minimal Broadcast HUD -->
     <div id="hud-playing" class="hud-layer hidden">
-      <!-- Top-Left Broadcast Scorebug -->
-      <div class="scorebug">
+      <!-- Solo Top-Left Broadcast Scorebug -->
+      <div id="scorebug-solo" class="scorebug">
         <div class="scorebug-header">
           <span id="hud-mode-badge" class="mode-tag">RIM-BREAKER</span>
           <span id="hud-best-label" class="best-tag">BEST 0</span>
@@ -40,7 +40,6 @@
           </div>
         </div>
 
-        <!-- Overdrive Gauge -->
         <div class="overdrive-wrap">
           <div class="overdrive-head">
             <span class="label-xs">RIM-BREAKER OVERDRIVE</span>
@@ -51,13 +50,59 @@
           </div>
         </div>
 
-        <!-- Lives (Survival) or Rack Tracker (3PT) -->
         <div id="hud-extra-row" class="extra-row hidden"></div>
       </div>
 
-      <!-- Top-Right Clock & Quick Actions -->
+      <!-- 3v3 Top-Center TV Broadcast Scorebug -->
+      <div id="scorebug-3v3" class="scorebug-3v3 hidden">
+        <div class="tv-main-row">
+          <div class="tv-team home">
+            <span class="tv-poss-dot" id="tv-poss-home"></span>
+            <div class="tv-team-info">
+              <span class="tv-team-tag">BREAKERS</span>
+              <span class="tv-team-sub">我方 HOME</span>
+            </div>
+            <span id="tv-home-score" class="tv-score">0</span>
+          </div>
+
+          <div class="tv-center">
+            <span class="tv-target">FIRST TO 21</span>
+            <span id="tv-shotclock" class="tv-clock">24</span>
+          </div>
+
+          <div class="tv-team away">
+            <span id="tv-away-score" class="tv-score">0</span>
+            <div class="tv-team-info away-align">
+              <span class="tv-team-tag">TITANS</span>
+              <span class="tv-team-sub">對手 AWAY</span>
+            </div>
+            <span class="tv-poss-dot" id="tv-poss-away"></span>
+          </div>
+        </div>
+
+        <div class="tv-meta-row">
+          <div class="tv-player-chip">
+            <span id="tv-player-badge" class="tv-p-num">#0 PG</span>
+            <div class="tv-mini-bar-wrap">
+              <span class="tv-mini-k">體力</span>
+              <div class="tv-mini-track"><div id="tv-stamina-fill" class="tv-mini-fill stamina"></div></div>
+            </div>
+            <div class="tv-mini-bar-wrap">
+              <span class="tv-mini-k">破框</span>
+              <div class="tv-mini-track"><div id="tv-od-fill" class="tv-mini-fill od"></div></div>
+            </div>
+          </div>
+          <span id="tv-status-hint" class="tv-status">準備開球</span>
+        </div>
+
+        <div id="tv-clear-alert" class="tv-clear-alert hidden">
+          洗球 • 請帶球或傳球至三分線外
+        </div>
+      </div>
+
+      <!-- Top-Right Clock (Solo) & Quick Actions -->
       <div class="top-right-panel">
-        <div class="clock-bug">
+        <div id="clock-solo" class="clock-bug">
           <div class="spot-info">
             <span id="hud-spot-label" class="spot-name">罰球線中距離</span>
             <span id="hud-spot-dist" class="spot-dist">4.3m • 2PT</span>
@@ -71,6 +116,7 @@
         </div>
 
         <div class="quick-actions">
+          <button id="btn-cam-toggle" class="icon-btn hidden" type="button" title="切換轉播視角 (C)">視角: 2K</button>
           <button id="btn-mute" class="icon-btn" type="button" title="靜音切換">音效: 開</button>
           <button id="btn-pause" class="icon-btn" type="button" title="暫停與設定">設定 / 暫停</button>
         </div>
@@ -82,58 +128,51 @@
         <div id="hud-callout-sub" class="callout-sub">+3 分 • 完美出手</div>
       </div>
 
-      <!-- Curved SVG Precision Shot Meter & Lateral Aim Bar -->
+      <!-- Floating Curved SVG Pure-Timing Shot Meter -->
       <div id="shot-meter-wrap" class="shot-meter-wrap hidden" aria-hidden="true">
+        <div id="meter-contest-badge" class="contest-badge open">空檔 OPEN</div>
         <svg class="arc-meter-svg" viewBox="0 0 180 180">
-          <!-- Background Track Arc -->
           <path
-            d="M 38 142 A 68 68 0 0 1 142 38"
+            d="M 41.9 138.1 A 68 68 0 0 1 138.1 41.9"
             fill="none"
-            stroke="rgba(11, 14, 21, 0.72)"
-            stroke-width="14"
+            stroke="rgba(11, 14, 21, 0.78)"
+            stroke-width="15"
             stroke-linecap="round"
           />
           <path
-            d="M 38 142 A 68 68 0 0 1 142 38"
+            d="M 41.9 138.1 A 68 68 0 0 1 138.1 41.9"
             fill="none"
-            stroke="rgba(247, 245, 240, 0.22)"
+            stroke="rgba(247, 245, 240, 0.24)"
             stroke-width="8"
             stroke-linecap="round"
           />
-          <!-- Gold Sweet Spot Arc (computed dynamically) -->
           <path
             id="meter-sweet-arc"
             d="M 85 45 A 68 68 0 0 1 112 39"
             fill="none"
             stroke="#E8A838"
-            stroke-width="10"
+            stroke-width="11"
             stroke-linecap="round"
           />
-          <!-- Fill Progress Arc -->
           <path
             id="meter-fill-arc"
-            d="M 38 142 A 68 68 0 0 1 38 142"
+            d="M 41.9 138.1 A 68 68 0 0 1 41.9 138.1"
             fill="none"
             stroke="#F7F5F0"
             stroke-width="8"
             stroke-linecap="round"
           />
-          <!-- Crisp Needle Marker -->
-          <circle id="meter-needle" cx="38" cy="142" r="7" fill="#F7F5F0" stroke="#0B0E15" stroke-width="2.5" />
+          <circle id="meter-needle" cx="41.9" cy="138.1" r="7" fill="#F7F5F0" stroke="#0B0E15" stroke-width="2.5" />
         </svg>
         <div class="meter-caption">
-          <span id="meter-label">按住蓄力 • 金色區間出手</span>
-        </div>
-        <div class="aim-bar-wrap">
-          <span class="aim-tick-center"></span>
-          <div id="aim-dot" class="aim-dot"></div>
+          <span id="meter-label">純蓄力出手 • 金色區間放開</span>
         </div>
       </div>
 
-      <!-- Control Prompt & Live Trajectory Lock Pill -->
+      <!-- Bottom Control Legend -->
       <div id="aim-prompt" class="aim-prompt">
-        <span id="aim-lock-dot" class="aim-lock-dot swish"></span>
-        <span id="aim-prompt-text">自由瞄準 • 指引鼠標至籃框空心或白框打板 • 按住左鍵/空白鍵蓄力</span>
+        <span id="aim-lock-dot" class="aim-lock-dot"></span>
+        <span id="aim-prompt-text">按住左鍵/空白鍵蓄力並在金色區放開</span>
       </div>
 
       <!-- Freestyle Bottom-Left Toolbar -->
@@ -163,6 +202,10 @@
           <span id="tele-peak" class="tele-v">--</span>
         </div>
         <div class="tele-item">
+          <span class="tele-k">干擾</span>
+          <span id="tele-contest" class="tele-v">--</span>
+        </div>
+        <div class="tele-item">
           <span class="tele-k">出手評估</span>
           <span id="tele-quality" class="tele-v">--</span>
         </div>
@@ -176,9 +219,13 @@
           <div class="eyebrow">PRO 3D BASKETBALL SIMULATION</div>
           <h1 class="brand-title">RIM-BREAKER</h1>
           <p class="brand-sub">
-            240Hz 真實球體物理 • 即時 Verlet 雙材質球網 • 破框碎裂慢動作特寫
+            純蓄力精準出手 • 6 名立體骨骼球員 3v3 半場真實攻防 • 240Hz 物理與破框碎裂特寫
           </p>
           <div class="title-highscores">
+            <div class="hs-chip">
+              <span class="hs-k">3v3 累計勝場</span>
+              <span id="ts-hs-match3v3" class="hs-v">0</span>
+            </div>
             <div class="hs-chip">
               <span class="hs-k">破框挑戰最高</span>
               <span id="ts-hs-rimbreaker" class="hs-v">0</span>
@@ -195,11 +242,17 @@
         </div>
 
         <div class="setup-panel">
-          <!-- Game Mode Selector -->
           <div class="setup-section">
             <div class="sec-label">選擇比賽模式</div>
+            <button class="mode-card mode-featured active" data-mode="match3v3" type="button">
+              <div class="mc-featured-head">
+                <span class="mc-title">3v3 半場比賽 (MATCH 3v3)</span>
+                <span class="mc-tag">先得 21 分</span>
+              </div>
+              <div class="mc-desc">6名立體球員真實攻防 • 傳球／過人／灌籃／火鍋／籃板 • 洗球與24秒進攻時鐘 • 純蓄力出手</div>
+            </button>
             <div class="mode-grid">
-              <button class="mode-card active" data-mode="rimbreaker" type="button">
+              <button class="mode-card" data-mode="rimbreaker" type="button">
                 <div class="mc-title">破框挑戰</div>
                 <div class="mc-desc">90秒熱點計分 • 蓄滿能量直接震碎籃板玻璃 +10分</div>
               </button>
@@ -213,12 +266,11 @@
               </button>
               <button class="mode-card" data-mode="freestyle" type="button">
                 <div class="mc-title">自由練球</div>
-                <div class="mc-desc">WASD 自由跑位 • 實時彈道數據 • 隨時充能測試破框</div>
+                <div class="mc-desc">WASD 自由跑位切入灌籃 • 隨時充能測試破框</div>
               </button>
             </div>
           </div>
 
-          <!-- Venue / Skin / Controls / Quality Selectors -->
           <div class="setup-options">
             <div class="opt-group">
               <div class="sec-label">球場場景</div>
@@ -240,10 +292,10 @@
 
             <div class="opt-row-2">
               <div class="opt-group">
-                <div class="sec-label">投籃操作</div>
-                <div class="seg-row" data-group="control">
-                  <button class="seg-btn active" data-val="meter" type="button">精準蓄力</button>
-                  <button class="seg-btn" data-val="swipe" type="button">滑動投籃</button>
+                <div class="sec-label">比賽難度</div>
+                <div class="seg-row" data-group="difficulty">
+                  <button class="seg-btn active" data-val="standard" type="button">標準</button>
+                  <button class="seg-btn" data-val="pro" type="button">職業</button>
                 </div>
               </div>
               <div class="opt-group">
@@ -288,17 +340,17 @@
           </div>
           <div class="opt-row-2">
             <div class="opt-group">
-              <div class="sec-label">投籃操作</div>
-              <div class="seg-row" data-group="pause-control">
-                <button class="seg-btn" data-val="meter" type="button">精準蓄力</button>
-                <button class="seg-btn" data-val="swipe" type="button">滑動投籃</button>
+              <div class="sec-label">比賽難度</div>
+              <div class="seg-row" data-group="pause-difficulty">
+                <button class="seg-btn" data-val="standard" type="button">標準</button>
+                <button class="seg-btn" data-val="pro" type="button">職業</button>
               </div>
             </div>
             <div class="opt-group">
-              <div class="sec-label">輔助功能</div>
-              <div class="toggle-row">
-                <button id="btn-toggle-arc" class="seg-btn active" type="button">彈道預覽: 開</button>
-                <button id="btn-toggle-assist" class="seg-btn active" type="button">標準輔助</button>
+              <div class="sec-label">3v3 視角</div>
+              <div class="seg-row" data-group="pause-camera">
+                <button class="seg-btn" data-val="2k" type="button">2K 視角</button>
+                <button class="seg-btn" data-val="sideline" type="button">側邊轉播</button>
               </div>
             </div>
           </div>
@@ -317,11 +369,11 @@
         <div class="eyebrow">FINAL BOX SCORE</div>
         <h2 id="go-title" class="go-title">比賽結束</h2>
         <div class="go-score-hero">
-          <span class="label-xs">FINAL SCORE</span>
+          <span id="go-score-label" class="label-xs">FINAL SCORE</span>
           <div id="go-score" class="go-score-num">0</div>
           <div id="go-highscore" class="go-hs">最高紀錄: 0</div>
         </div>
-        <div class="go-stats-grid">
+        <div id="go-stats-solo" class="go-stats-grid">
           <div class="go-stat">
             <span class="tele-k">命中率 FG%</span>
             <span id="go-fg" class="go-stat-v">0%</span>
@@ -337,6 +389,32 @@
           <div class="go-stat">
             <span class="tele-k">破框碎板</span>
             <span id="go-shatters" class="go-stat-v">0</span>
+          </div>
+        </div>
+        <div id="go-stats-3v3" class="go-stats-grid go-stats-3 hidden">
+          <div class="go-stat">
+            <span class="tele-k">得分 PTS</span>
+            <span id="go3-pts" class="go-stat-v">0</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">命中率 FG%</span>
+            <span id="go3-fg" class="go-stat-v">0%</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">助攻 AST</span>
+            <span id="go3-ast" class="go-stat-v">0</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">籃板 REB</span>
+            <span id="go3-reb" class="go-stat-v">0</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">火鍋 BLK</span>
+            <span id="go3-blk" class="go-stat-v">0</span>
+          </div>
+          <div class="go-stat">
+            <span class="tele-k">抄截 / 灌籃</span>
+            <span id="go3-stl-dnk" class="go-stat-v">0 / 0</span>
           </div>
         </div>
         <div class="modal-footer">
