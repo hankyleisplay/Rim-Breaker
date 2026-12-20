@@ -94,7 +94,8 @@ export class ArenaManager {
 
   setQuality(quality: QualityPreset): void {
     this.quality = quality;
-    const mapRes = quality === 'ultra' ? 2048 : 1024;
+    this.keyLight.castShadow = quality !== 'balanced';
+    const mapRes = quality === 'ultra' ? 2048 : quality === 'high' ? 1024 : 512;
     if (this.keyLight.shadow.mapSize.width !== mapRes) {
       this.keyLight.shadow.mapSize.set(mapRes, mapRes);
       if (this.keyLight.shadow.map) {
@@ -171,7 +172,7 @@ export class ArenaManager {
     const geo = new THREE.PlaneGeometry(spanX, spanZ);
 
     let mat: THREE.Material;
-    if (physical) {
+    if (physical && this.quality !== 'balanced') {
       mat = new THREE.MeshPhysicalMaterial({
         map: texSet.map,
         bumpMap: texSet.bumpMap,

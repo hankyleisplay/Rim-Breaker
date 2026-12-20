@@ -12,42 +12,52 @@ import {
   RIM_BREAKER_SPOTS,
   THREE_POINT_SPOTS,
 } from '../physics/constants.ts';
-import { BallPhysics, solveShotToTarget, type ShotSolution } from '../physics/ballPhysics.ts';
+import { BallPhysics, solveShotToTarget } from '../physics/ballPhysics.ts';
 import { ArenaManager } from '../scene/arenas.ts';
 import { HoopAssembly } from '../scene/hoop.ts';
 import { BallVisualAndEffects } from '../scene/effects.ts';
+import { PlayerModel, type PlayerAnimState } from '../scene/playerModel.ts';
 import { SoundEngine } from '../audio/soundEngine.ts';
-import { InputController, type ShotInputRelease } from './inputController.ts';
+import { InputController, type PureTimingRelease } from './inputController.ts';
+import { Match3v3Controller, type PlayerEntity } from './match3v3.ts';
 import type {
-  AimTargetMode,
   BallSkinId,
-  ControlScheme,
+  CameraMode3v3,
+  ContestTier,
+  DifficultyLevel,
   GameModeId,
   GamePhase,
   GameSnapshot,
   HighScoresMap,
   PersistedSettings,
-  PreviewLockStatus,
   QualityPreset,
   ShotQuality,
   ShotTelemetry,
+  TeamId,
   VenueId,
   WindState,
 } from '../types.ts';
 
-const STORAGE_SETTINGS_KEY = 'rimbreaker_settings_v1';
-const STORAGE_SCORES_KEY = 'rimbreaker_scores_v1';
+const STORAGE_SETTINGS_KEY = 'rimbreaker_settings_v2';
+const STORAGE_SCORES_KEY = 'rimbreaker_scores_v2';
 
 const MODE_LABELS: Record<GameModeId, string> = {
+  match3v3: 'MATCH 3v3',
   rimbreaker: 'RIM-BREAKER',
   threepoint: '3-PT CONTEST',
   suddendeath: 'STREET SURVIVAL',
   freestyle: 'SHOOTAROUND',
 };
 
-interface ResolvedAimTarget {
-  mode: AimTargetMode;
-  point: THREE.Vector3;
+interface PendingShotMeta {
+  scorerTeam: TeamId;
+  isDunk: boolean;
+  releasePct: number;
+  shotQuality: ShotQuality;
+  contestPct: number;
+  contestTier: ContestTier;
+  distanceMeters: number;
+  arcPeakMeters: number;
 }
 
 export class GameEngine {
@@ -63,6 +73,8 @@ export class GameEngine {
   private readonly physics: BallPhysics;
   private readonly sound: SoundEngine;
   private readonly input: InputController;
+  private readonly match3v3: Match3v3Controller;
+  private readonly soloPlayer: PlayerModel;
 
   private readonly onSnapshot: (snap: GameSnapshot) => void;
 
@@ -78,14 +90,25 @@ export class GameEngine {
   private bestStreak = 0;
   private overdrive = 0;
   private lives = 3;
-  private maxLives = 3;
+  private readonly maxLives = 3;
   private makes = 0;
   private attempts = 0;
   private swishes = 0;
   private shatterCount = 0;
 
+  // Solo shooter state
   private shooterX = 0;
   private shooterZ = 5.85;
+  private shooterFacingYaw = Math.PI;
+  private soloAnimState: PlayerAnimState = 'dribble';
+  private soloActionTimer = 0;
+  private soloMoveSpeed = 0;
+  private soloDunkActive = false;
+  private soloDunkProgress = 0;
+  private soloDunkScored = false;
+  private soloDunkStartPos = new THREE.Vector3();
+  private soloDribbleBounceProg = 0;
+
   private spotLabel = '罰球線中距離';
   private spotMultiplier = 1;
   private spotIsThree = false;
@@ -98,26 +121,22 @@ export class GameEngine {
   private sdStage = 0;
   private wind: WindState = { x: 0, z: 0, speedMps: 0, directionDeg: 0 };
 
-  // Shot lifecycle & slow-mo
+  // Shot lifecycle & telemetry
   private shotInFlight = false;
   private shotLaunchedWhileTimePositive = true;
-  private shotDeadWaitTimer = 0;
   private shotReleasePct = 0.78;
   private shotQuality: ShotQuality = 'perfect';
-  private shotAimErrorMeters = 0;
   private shotArcPeakMeters = 4.6;
   private shotDistanceMeters = 4.25;
   private shotWasMoneyBall = false;
   private shotIdCounter = 0;
   private lastShot: ShotTelemetry | null = null;
   private lastCountdownWhole = -1;
-  private previewLock: PreviewLockStatus = 'swish';
-  private aimMode: AimTargetMode = 'rim';
-  private aimTargetPoint = new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ);
-  private aimOffsetXMeters = 0;
-  private lockedChargeTarget: ResolvedAimTarget | null = null;
-  private readonly aimRaycaster = new THREE.Raycaster();
-  private readonly tmpNdc = new THREE.Vector2();
+  private pending3v3Shot: PendingShotMeta | null = null;
+
+  // Contest & meter projection
+  private currentContestPct = 0;
+  private currentContestTier: ContestTier = 'open';
 
   // Slow-mo shatter & camera dynamics
   private slowMoTimer = 0;
@@ -125,14 +144,17 @@ export class GameEngine {
   private screenShake = 0;
   private releaseJumpLift = 0;
   private releaseFovBoost = 0;
-  private cameraLookAt = new THREE.Vector3(0, 2.75, HOOP.rimCenterZ);
-  private cameraPosSmooth = new THREE.Vector3(0, 2.4, 8.2);
+  private cameraLookAt = new THREE.Vector3(0, 1.8, 4.6);
+  private cameraPosSmooth = new THREE.Vector3(0, 5.2, 14.0);
   private titleOrbitAngle = 0.25;
   private lastEmberSpawnTime = 0;
+  private lastDribbleSfxTime = 0;
 
-  // Cached ballistic solution for live preview & release
-  private cachedIdeal: ShotSolution | null = null;
-  private cachedIdealKey = '';
+  // Reusable scratch vectors
+  private readonly tmpVec = new THREE.Vector3();
+  private readonly tmpVecB = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpForward = new THREE.Vector3();
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -150,13 +172,11 @@ export class GameEngine {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(
-      Math.min(window.devicePixelRatio || 1, this.settings.quality === 'ultra' ? 2 : this.settings.quality === 'high' ? 1.25 : 1)
-    );
+    this.renderer.setPixelRatio(this.computeTargetPixelRatio(this.settings.quality));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.enabled = this.settings.quality !== 'balanced';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     // 2. Scene & Camera
@@ -173,9 +193,9 @@ export class GameEngine {
 
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(window.innerWidth, window.innerHeight),
-      0.34, // subtle strength
-      0.42, // radius
-      0.90 // high threshold so court lines & HUD never bloom
+      0.34,
+      0.42,
+      0.90
     );
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
@@ -197,15 +217,106 @@ export class GameEngine {
     this.sound = new SoundEngine();
     this.sound.setMuted(this.settings.muted);
 
-    this.input = new InputController(
-      canvas,
-      (release) => this.handleShotRelease(release),
-      () => this.sound.unlock()
+    // 5. Articulated 3D Players: 6-player 3v3 roster + dedicated solo #0 shooter
+    this.match3v3 = new Match3v3Controller(this.arena.maxAnisotropy, {
+      launchBallPhysics: (startPos, velocity, spin) => {
+        this.shotInFlight = true;
+        this.physics.launch(startPos, velocity, spin);
+        this.effects.ballMesh.position.copy(startPos);
+        this.effects.spawnChalkPuff(startPos);
+      },
+      resetBallHeld: (pos) => {
+        this.shotInFlight = false;
+        this.physics.resetToHeld(pos.x, pos.y, pos.z);
+        this.effects.ballMesh.position.copy(pos);
+        this.effects.ballMesh.quaternion.copy(this.physics.quat);
+      },
+      getBallPos: () => this.physics.pos,
+      getBallVel: () => this.physics.vel,
+      isBallShotActive: () => this.physics.isShotActive,
+      onDribbleBounce: () => {
+        const now = performance.now();
+        if (now - this.lastDribbleSfxTime > 160) {
+          this.lastDribbleSfxTime = now;
+          this.sound.playBounce(2.1);
+        }
+      },
+      onReleaseShot: (info) => this.handle3v3ShotReleased(info),
+      onPass: () => this.sound.playPassWhoosh(),
+      onBlock: (blocker) => this.handle3v3Block(blocker),
+      onStealSuccess: (stealer) => this.handle3v3Steal(stealer),
+      onRebound: (player, isOffensive) => this.handle3v3Rebound(player, isOffensive),
+      onDunkComplete: (dunker, points, assist) => this.handle3v3DunkComplete(dunker, points, assist),
+      onWhistle: (reason) => {
+        this.sound.playWhistle();
+        this.showTransientCallout('哨響 WHISTLE', reason, true);
+      },
+      onSneakerSqueak: () => this.sound.playSneakerSqueak(),
+      onBanner: (title, subtitle) => {
+        this.arena.jumbotron.flashBanner(title, subtitle, 1.9);
+      },
+      onGameOver: (winner) => this.handle3v3GameOver(winner),
+    });
+    this.match3v3.setDifficulty(this.settings.difficulty);
+    this.match3v3.startWarmupPose();
+    this.scene.add(this.match3v3.root);
+
+    this.soloPlayer = new PlayerModel(
+      {
+        id: 'solo-0',
+        name: 'MERCER',
+        team: 'home',
+        role: 'PG',
+        jerseyNumber: 0,
+        heightMeters: 1.92,
+        skinColor: '#C68652',
+        hairColor: '#1a1410',
+        hairStyle: 'fade',
+        armSleeveRight: true,
+        sneakerPrimary: '#1a1e28',
+        sneakerAccent: '#E8A838',
+      },
+      this.arena.maxAnisotropy
     );
-    this.input.setConfig(this.settings.controlScheme, this.settings.mode, this.settings.aimAssist);
+    this.soloPlayer.group.visible = false;
+    this.scene.add(this.soloPlayer.group);
+
+    // 6. Pure-Timing Input Controller
+    this.input = new InputController(canvas, {
+      onShotRelease: (release) => this.handleShotRelease(release),
+      onChargeStart: () => this.handleChargeStart(),
+      onDefenseJump: () => {
+        if (this.phase === 'playing' && this.settings.mode === 'match3v3') {
+          this.match3v3.handleUserDefenseJump();
+        }
+      },
+      onPassOrSwitch: () => {
+        if (this.phase === 'playing' && this.settings.mode === 'match3v3') {
+          this.match3v3.handleUserPassOrSwitch();
+        }
+      },
+      onCrossover: () => {
+        if (this.phase === 'playing' && this.settings.mode === 'match3v3') {
+          const mv = this.input.getMoveVector();
+          this.match3v3.handleUserCrossover(mv.x, mv.z);
+        }
+      },
+      onSteal: () => {
+        if (this.phase === 'playing' && this.settings.mode === 'match3v3') {
+          this.match3v3.handleUserSteal();
+        }
+      },
+      onToggleCamera: () => {
+        if (this.phase === 'playing' && this.settings.mode === 'match3v3') {
+          this.toggleCameraMode();
+        }
+      },
+      onUnlockAudio: () => this.sound.unlock(),
+    });
+    this.input.setConfig(this.settings.mode, this.settings.difficulty);
 
     this.prepareSpotForCurrentMode(true);
-    this.resetBallToShooter();
+    this.syncEntityVisibility();
 
     window.addEventListener('resize', this.handleResize);
     this.lastFrameMs = performance.now();
@@ -213,15 +324,18 @@ export class GameEngine {
     this.loop(this.lastFrameMs);
   }
 
+  private computeTargetPixelRatio(quality: QualityPreset): number {
+    return Math.min(window.devicePixelRatio || 1, quality === 'ultra' ? 2 : quality === 'high' ? 1.25 : 1);
+  }
+
   private loadSettings(): PersistedSettings {
     const defaults: PersistedSettings = {
       venue: 'arena',
       skin: 'classic',
-      mode: 'rimbreaker',
-      controlScheme: 'meter',
+      mode: 'match3v3',
+      difficulty: 'standard',
+      cameraMode: '2k',
       quality: 'high',
-      aimAssist: true,
-      trajectoryPreview: true,
       muted: false,
     };
     try {
@@ -243,6 +357,7 @@ export class GameEngine {
 
   private loadHighScores(): HighScoresMap {
     const defaults: HighScoresMap = {
+      match3v3: 0,
       rimbreaker: 0,
       threepoint: 0,
       suddendeath: 0,
@@ -269,6 +384,12 @@ export class GameEngine {
     this.hoop.net.setStyle(this.settings.venue === 'arena' ? 'nylon' : 'chain');
   }
 
+  private syncEntityVisibility(): void {
+    const showMatch = this.phase === 'title' || this.settings.mode === 'match3v3';
+    this.match3v3.setVisible(showMatch);
+    this.soloPlayer.group.visible = !showMatch;
+  }
+
   // --- Public UI Controls ---
 
   setVenue(venue: VenueId): void {
@@ -291,42 +412,39 @@ export class GameEngine {
   setMode(mode: GameModeId): void {
     this.settings.mode = mode;
     this.saveSettings();
-    this.input.setConfig(this.settings.controlScheme, mode, this.settings.aimAssist);
+    this.input.setConfig(mode, this.settings.difficulty);
     if (this.phase === 'title') {
       this.prepareSpotForCurrentMode(true);
-      this.resetBallToShooter();
+      this.syncEntityVisibility();
     }
     this.emitSnapshot();
   }
 
-  setControlScheme(scheme: ControlScheme): void {
-    this.settings.controlScheme = scheme;
+  setDifficulty(difficulty: DifficultyLevel): void {
+    this.settings.difficulty = difficulty;
     this.saveSettings();
-    this.input.setConfig(scheme, this.settings.mode, this.settings.aimAssist);
+    this.input.setConfig(this.settings.mode, difficulty);
+    this.match3v3.setDifficulty(difficulty);
     this.emitSnapshot();
+  }
+
+  setCameraMode(cameraMode: CameraMode3v3): void {
+    this.settings.cameraMode = cameraMode;
+    this.saveSettings();
+    this.emitSnapshot();
+  }
+
+  toggleCameraMode(): void {
+    this.setCameraMode(this.settings.cameraMode === '2k' ? 'sideline' : '2k');
   }
 
   setQuality(quality: QualityPreset): void {
     this.settings.quality = quality;
     this.saveSettings();
-    this.renderer.setPixelRatio(
-      Math.min(window.devicePixelRatio || 1, quality === 'ultra' ? 2 : quality === 'high' ? 1.25 : 1)
-    );
+    this.renderer.shadowMap.enabled = quality !== 'balanced';
+    this.renderer.setPixelRatio(this.computeTargetPixelRatio(quality));
     this.composer.setPixelRatio(this.renderer.getPixelRatio());
     this.arena.setQuality(quality);
-    this.emitSnapshot();
-  }
-
-  setAimAssist(enabled: boolean): void {
-    this.settings.aimAssist = enabled;
-    this.saveSettings();
-    this.input.setConfig(this.settings.controlScheme, this.settings.mode, enabled);
-    this.emitSnapshot();
-  }
-
-  setTrajectoryPreview(enabled: boolean): void {
-    this.settings.trajectoryPreview = enabled;
-    this.saveSettings();
     this.emitSnapshot();
   }
 
@@ -338,19 +456,21 @@ export class GameEngine {
   }
 
   startGame(modeOverride?: GameModeId): void {
+    (document.activeElement as HTMLElement | null)?.blur?.();
     this.sound.unlock();
     if (modeOverride) {
       this.settings.mode = modeOverride;
       this.saveSettings();
     }
-    this.input.setConfig(this.settings.controlScheme, this.settings.mode, this.settings.aimAssist);
+    this.input.setConfig(this.settings.mode, this.settings.difficulty);
+    this.input.resetCharge();
 
     this.phase = 'playing';
     this.score = 0;
     this.streak = 0;
     this.bestStreak = 0;
     this.overdrive = 0;
-    this.lives = 3;
+    this.lives = this.maxLives;
     this.makes = 0;
     this.attempts = 0;
     this.swishes = 0;
@@ -359,43 +479,73 @@ export class GameEngine {
     this.rackBallIndex = 0;
     this.sdStage = 0;
     this.lastShot = null;
+    this.pending3v3Shot = null;
     this.shotInFlight = false;
-    this.shotDeadWaitTimer = 0;
+    this.soloDunkActive = false;
+    this.soloDunkProgress = 0;
+    this.soloDunkScored = false;
+    this.soloAnimState = 'dribble';
+    this.soloActionTimer = 0;
     this.slowMoTimer = 0;
     this.glassResetTimer = 0;
     this.lastCountdownWhole = -1;
     this.releaseJumpLift = 0;
-
-    if (this.settings.mode === 'rimbreaker') {
-      this.timeRemaining = 90.0;
-    } else if (this.settings.mode === 'threepoint') {
-      this.timeRemaining = 70.0;
-    } else {
-      this.timeRemaining = 0;
-    }
+    this.currentContestPct = 0;
+    this.currentContestTier = 'open';
 
     this.hoop.resetGlass();
     this.hoop.net.reset();
-    this.prepareSpotForCurrentMode(true);
-    this.snapCameraBehindShooter();
-    this.resetBallToShooter(true);
-    this.input.setCanShoot(true);
-    this.arena.jumbotron.flashBanner('TIP-OFF!', MODE_LABELS[this.settings.mode], 1.8);
+    this.syncEntityVisibility();
+
+    if (this.settings.mode === 'match3v3') {
+      this.timeRemaining = 0;
+      this.wind = { x: 0, z: 0, speedMps: 0, directionDeg: 0 };
+      this.match3v3.setDifficulty(this.settings.difficulty);
+      this.match3v3.resetMatch();
+      this.snapCameraForCurrentMode();
+      this.input.setState(true, this.match3v3.canUserShootNow(), !this.match3v3.isUserOnOffense());
+      this.syncDisplayedBallSkin();
+    } else {
+      if (this.settings.mode === 'rimbreaker') {
+        this.timeRemaining = 90.0;
+      } else if (this.settings.mode === 'threepoint') {
+        this.timeRemaining = 70.0;
+      } else {
+        this.timeRemaining = 0;
+      }
+      this.prepareSpotForCurrentMode(true);
+      this.syncSoloPlayerPose(0.016, 0, 0);
+      this.resetSoloBallToPlayer();
+      this.snapCameraForCurrentMode();
+      this.input.setDynamicSweetSpotHalfWidth(this.settings.difficulty === 'pro' ? 0.056 : 0.088);
+      this.input.setState(true, true, false);
+      this.arena.jumbotron.flashBanner('TIP-OFF!', MODE_LABELS[this.settings.mode], 1.8);
+    }
+
     this.emitSnapshot();
   }
 
   pauseGame(): void {
     if (this.phase === 'playing') {
       this.phase = 'paused';
-      this.input.setCanShoot(false);
+      this.input.setState(false, false, false);
       this.emitSnapshot();
     }
   }
 
   resumeGame(): void {
     if (this.phase === 'paused') {
+      (document.activeElement as HTMLElement | null)?.blur?.();
       this.phase = 'playing';
-      this.input.setCanShoot(!this.shotInFlight && !this.hoop.backboardShattered);
+      if (this.settings.mode === 'match3v3') {
+        this.input.setState(
+          true,
+          this.match3v3.canUserShootNow() && !this.hoop.backboardShattered,
+          !this.match3v3.isUserOnOffense()
+        );
+      } else {
+        this.input.setState(true, !this.shotInFlight && !this.soloDunkActive && !this.hoop.backboardShattered, false);
+      }
       this.emitSnapshot();
     }
   }
@@ -403,15 +553,18 @@ export class GameEngine {
   returnToTitle(): void {
     this.phase = 'title';
     this.shotInFlight = false;
-    this.input.setCanShoot(false);
+    this.soloDunkActive = false;
+    this.pending3v3Shot = null;
+    this.input.setState(false, false, false);
     this.hoop.resetGlass();
+    this.match3v3.startWarmupPose();
+    this.syncEntityVisibility();
     this.prepareSpotForCurrentMode(true);
-    this.resetBallToShooter(true);
     this.emitSnapshot();
   }
 
   jumpToFreestyleSpot(spotId: string): void {
-    if (this.settings.mode !== 'freestyle' || this.shotInFlight) return;
+    if (this.settings.mode !== 'freestyle' || this.shotInFlight || this.soloDunkActive) return;
     const spot = FREESTYLE_SPOTS.find((s) => s.id === spotId);
     if (!spot) return;
     this.shooterX = spot.x;
@@ -419,9 +572,10 @@ export class GameEngine {
     this.spotLabel = spot.label;
     this.spotMultiplier = spot.multiplier;
     this.spotIsThree = spot.isThreePointer;
-    this.cachedIdealKey = '';
-    this.snapCameraBehindShooter();
-    this.resetBallToShooter(true);
+    this.shooterFacingYaw = Math.atan2(HOOP.rimCenterX - this.shooterX, HOOP.rimCenterZ - this.shooterZ);
+    this.syncSoloPlayerPose(0.016, 0, 0);
+    this.resetSoloBallToPlayer();
+    this.snapCameraForCurrentMode();
     this.emitSnapshot();
   }
 
@@ -451,9 +605,8 @@ export class GameEngine {
   private prepareSpotForCurrentMode(initial = false): void {
     const mode = this.settings.mode;
     if (mode === 'rimbreaker') {
-      const pool = RIM_BREAKER_SPOTS;
-      const idx = initial ? 0 : Math.floor(Math.random() * pool.length);
-      const spot = pool[idx];
+      const idx = initial ? 0 : Math.floor(Math.random() * RIM_BREAKER_SPOTS.length);
+      const spot = RIM_BREAKER_SPOTS[idx];
       this.shooterX = spot.x;
       this.shooterZ = spot.z;
       this.spotLabel = spot.label;
@@ -467,37 +620,33 @@ export class GameEngine {
       this.spotMultiplier = 1;
       this.spotIsThree = true;
     } else if (mode === 'suddendeath') {
-      // Escalate distance with stage
       const distList = [4.25, 5.25, 6.2, 7.35, 8.2, 9.2, 10.6];
       const d = distList[Math.min(distList.length - 1, this.sdStage)];
-      const angleSpread = this.sdStage === 0 ? 0 : ((this.sdStage % 2 === 0 ? 1 : -1) * Math.min(0.95, 0.28 + this.sdStage * 0.14));
-      this.shooterX = Math.sin(angleSpread) * d;
-      this.shooterZ = HOOP.rimCenterZ + Math.cos(angleSpread) * d;
-      this.shooterX = Math.max(-6.8, Math.min(6.8, this.shooterX));
-      this.shooterZ = Math.max(2.1, Math.min(12.8, this.shooterZ));
+      const angleSpread =
+        this.sdStage === 0 ? 0 : (this.sdStage % 2 === 0 ? 1 : -1) * Math.min(0.95, 0.28 + this.sdStage * 0.14);
+      this.shooterX = Math.max(-6.8, Math.min(6.8, Math.sin(angleSpread) * d));
+      this.shooterZ = Math.max(2.1, Math.min(12.8, HOOP.rimCenterZ + Math.cos(angleSpread) * d));
       this.spotIsThree = this.computeIsThreePointer(this.shooterX, this.shooterZ);
       this.spotMultiplier = d >= 10.0 ? 2 : 1;
       this.spotLabel = `生存關卡 ${this.sdStage + 1}`;
-    } else {
-      if (initial) {
-        const spot = FREESTYLE_SPOTS[0];
-        this.shooterX = spot.x;
-        this.shooterZ = spot.z;
-        this.spotLabel = spot.label;
-        this.spotMultiplier = spot.multiplier;
-        this.spotIsThree = spot.isThreePointer;
-      }
+    } else if (mode === 'freestyle' && initial) {
+      const spot = FREESTYLE_SPOTS[0];
+      this.shooterX = spot.x;
+      this.shooterZ = spot.z;
+      this.spotLabel = spot.label;
+      this.spotMultiplier = spot.multiplier;
+      this.spotIsThree = spot.isThreePointer;
     }
 
+    this.shooterFacingYaw = Math.atan2(HOOP.rimCenterX - this.shooterX, HOOP.rimCenterZ - this.shooterZ);
     this.refreshWindForSpot();
     this.syncDisplayedBallSkin();
-    this.cachedIdealKey = '';
   }
 
   private refreshWindForSpot(): void {
     const outdoor = this.settings.venue !== 'arena';
-    if (!outdoor || this.settings.mode === 'freestyle' || this.settings.mode === 'rimbreaker') {
-      if (this.settings.mode === 'suddendeath' && outdoor && this.sdStage >= 1) {
+    if (outdoor && this.settings.mode === 'suddendeath') {
+      if (this.sdStage >= 1) {
         const speed = Math.min(2.4, 0.7 + this.sdStage * 0.26);
         const dir = ((this.sdStage * 137) % 360) * (Math.PI / 180);
         this.wind = {
@@ -507,11 +656,8 @@ export class GameEngine {
           directionDeg: Math.round((dir * 180) / Math.PI),
         };
       } else {
-        this.wind = { x: 0, z: 0, speedMps: 0, directionDeg: 0 };
+        this.wind = { x: 0.65, z: 0.45, speedMps: 0.8, directionDeg: 35 };
       }
-    } else if (this.settings.mode === 'suddendeath' && outdoor) {
-      const speed = 0.8;
-      this.wind = { x: 0.65, z: 0.45, speedMps: speed, directionDeg: 35 };
     } else {
       this.wind = { x: 0, z: 0, speedMps: 0, directionDeg: 0 };
     }
@@ -524,246 +670,303 @@ export class GameEngine {
     return Math.hypot(x - HOOP.rimCenterX, z - HOOP.rimCenterZ) >= COURT.threePointRadius;
   }
 
-  private getShooterBallHoldPosition(): THREE.Vector3 {
-    const toHoopX = HOOP.rimCenterX - this.shooterX;
-    const toHoopZ = HOOP.rimCenterZ - this.shooterZ;
-    const len = Math.max(0.01, Math.hypot(toHoopX, toHoopZ));
-    const ux = toHoopX / len;
-    const uz = toHoopZ / len;
-
-    const lift = this.input.isCharging
-      ? Math.min(BALL.jumpLiftMeters, (this.input.currentMeterValue / 0.78) * BALL.jumpLiftMeters)
-      : this.releaseJumpLift;
-
-    return new THREE.Vector3(
-      this.shooterX + ux * 0.24,
-      BALL.releaseHeightStanding + lift,
-      this.shooterZ + uz * 0.24
-    );
+  private canSoloDunkNow(): boolean {
+    if (this.settings.mode !== 'freestyle') return false;
+    return Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ) <= 2.75;
   }
 
-  private getShotSolutionCached(
-    startPos: THREE.Vector3,
-    target: THREE.Vector3,
-    isBackboard: boolean
-  ): ShotSolution {
-    const key = `${startPos.x.toFixed(2)}|${startPos.y.toFixed(2)}|${startPos.z.toFixed(2)}|${target.x.toFixed(2)}|${target.y.toFixed(2)}|${target.z.toFixed(2)}|${isBackboard ? 1 : 0}|${this.wind.x.toFixed(2)}|${this.wind.z.toFixed(2)}`;
-    if (this.cachedIdeal && this.cachedIdealKey === key) {
-      return this.cachedIdeal;
-    }
-    this.cachedIdeal = solveShotToTarget(startPos, target, isBackboard, this.wind.x, this.wind.z);
-    this.cachedIdealKey = key;
-    return this.cachedIdeal;
-  }
-
-  /**
-   * Resolve exact 3D world aim point from pointer/keyboard NDC via 3-stage raycast:
-   * 1. Horizontal Rim Plane (Y = 3.048) within rim circle
-   * 2. Tempered Glass Backboard Front Face (Z = 1.22) for bank shots
-   * 3. Camera-Facing Vertical Plane through Rim Center for unrestricted free aiming
-   */
-  private resolveCursorAimTarget(): ResolvedAimTarget {
-    const toHoopX = HOOP.rimCenterX - this.shooterX;
-    const toHoopZ = HOOP.rimCenterZ - this.shooterZ;
-    const dist = Math.max(0.5, Math.hypot(toHoopX, toHoopZ));
-    const ux = toHoopX / dist;
-    const uz = toHoopZ / dist;
-    const rightX = -uz;
-    const rightZ = ux;
-
-    if (this.settings.controlScheme === 'swipe') {
-      const offX = this.input.currentSwipeAimOffsetX;
-      return {
-        mode: 'rim',
-        point: new THREE.Vector3(
-          HOOP.rimCenterX + rightX * offX,
-          HOOP.rimCenterY,
-          HOOP.rimCenterZ + rightZ * offX
-        ),
-      };
-    }
-
-    // Lock 3D target point at charge start so jump-lift camera movement doesn't shift aim mid-charge
-    if (this.input.isCharging && this.lockedChargeTarget) {
-      return {
-        mode: this.lockedChargeTarget.mode,
-        point: this.lockedChargeTarget.point.clone(),
-      };
-    }
-
-    const { x: ndcX, y: ndcY, hasManualAim } = this.input.currentAimNdc;
-    if (!hasManualAim) {
-      return {
-        mode: 'rim',
-        point: new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ),
-      };
-    }
-
-    this.camera.updateMatrixWorld();
-    this.aimRaycaster.setFromCamera(this.tmpNdc.set(ndcX, ndcY), this.camera);
-    const ray = this.aimRaycaster.ray;
-
-    // 1. Horizontal Rim Plane (Y = 3.048) within outer rim silhouette (0.28m)
-    if (Math.abs(ray.direction.y) > 1e-4) {
-      const tRim = (HOOP.rimCenterY - ray.origin.y) / ray.direction.y;
-      if (tRim > 0.2) {
-        const rx = ray.origin.x + ray.direction.x * tRim;
-        const rz = ray.origin.z + ray.direction.z * tRim;
-        if (Math.hypot(rx - HOOP.rimCenterX, rz - HOOP.rimCenterZ) <= 0.28) {
-          return {
-            mode: 'rim',
-            point: new THREE.Vector3(rx, HOOP.rimCenterY, rz),
-          };
-        }
-      }
-    }
-
-    // 2. Tempered Glass Backboard Front Face (Z = 1.22)
-    if (ray.direction.z < -1e-4) {
-      const tBb = (HOOP.backboardFrontZ - ray.origin.z) / ray.direction.z;
-      if (tBb > 0.2) {
-        const bx = ray.origin.x + ray.direction.x * tBb;
-        const by = ray.origin.y + ray.direction.y * tBb;
-        if (
-          Math.abs(bx) <= HOOP.backboardHalfWidth &&
-          by >= HOOP.backboardBottomY &&
-          by <= HOOP.backboardTopY
-        ) {
-          return {
-            mode: 'backboard',
-            point: new THREE.Vector3(bx, by, HOOP.backboardFrontZ + BALL.radius),
-          };
-        }
-      }
-    }
-
-    // 3. Camera-facing vertical plane through rim center (unrestricted free aiming everywhere else)
-    const denom = ray.direction.x * ux + ray.direction.z * uz;
-    if (Math.abs(denom) > 1e-4) {
-      const tPlane =
-        ((HOOP.rimCenterX - ray.origin.x) * ux + (HOOP.rimCenterZ - ray.origin.z) * uz) / denom;
-      if (tPlane > 0.2) {
-        const hx = ray.origin.x + ray.direction.x * tPlane;
-        const hy = ray.origin.y + ray.direction.y * tPlane;
-        const hz = ray.origin.z + ray.direction.z * tPlane;
-
-        const latOff = Math.max(
-          -1.6,
-          Math.min(1.6, (hx - HOOP.rimCenterX) * rightX + (hz - HOOP.rimCenterZ) * rightZ)
-        );
-        const depthOff = Math.max(-0.8, Math.min(0.8, (hy - HOOP.rimCenterY) * 0.55));
-        return {
-          mode: 'free',
-          point: new THREE.Vector3(
-            HOOP.rimCenterX + rightX * latOff + ux * depthOff,
-            HOOP.rimCenterY,
-            HOOP.rimCenterZ + rightZ * latOff + uz * depthOff
-          ),
-        };
-      }
-    }
-
-    return {
-      mode: 'rim',
-      point: new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ),
-    };
-  }
-
-  private computeAimedShot(
-    startPos: THREE.Vector3,
-    aimTarget: ResolvedAimTarget,
-    powerMultiplier: number
-  ): { velocity: THREE.Vector3; spin: THREE.Vector3; arcPeakMeters: number; lateralErrorMeters: number } {
-    const isBackboard = aimTarget.mode === 'backboard';
-    const base = this.getShotSolutionCached(startPos, aimTarget.point, isBackboard);
-
-    const velocity = new THREE.Vector3(
-      base.velocity.x * powerMultiplier,
-      base.velocity.y * (1.0 + (powerMultiplier - 1.0) * 0.72),
-      base.velocity.z * powerMultiplier
-    );
-
-    const toHoopX = HOOP.rimCenterX - startPos.x;
-    const toHoopZ = HOOP.rimCenterZ - startPos.z;
-    const d = Math.max(0.5, Math.hypot(toHoopX, toHoopZ));
-    const rightX = -toHoopZ / d;
-    const rightZ = toHoopX / d;
-    const lateralErrorMeters =
-      (aimTarget.point.x - HOOP.rimCenterX) * rightX +
-      (aimTarget.point.z - HOOP.rimCenterZ) * rightZ;
-
-    return {
-      velocity,
-      spin: base.spin.clone(),
-      arcPeakMeters: base.arcPeakMeters,
-      lateralErrorMeters,
-    };
-  }
-
-  private resetBallToShooter(clearManualAim = false): void {
+  private resetSoloBallToPlayer(): void {
     this.shotInFlight = false;
-    this.shotDeadWaitTimer = 0;
-    this.lockedChargeTarget = null;
-    const holdPos = this.getShooterBallHoldPosition();
-    this.physics.resetToHeld(holdPos.x, holdPos.y, holdPos.z);
-    this.effects.ballMesh.position.copy(holdPos);
+    this.soloDunkActive = false;
+    this.soloAnimState = 'dribble';
+    const sock = this.soloPlayer.getBallSocketWorldPosition(this.tmpVec, 'dribble', this.soloDribbleBounceProg);
+    this.physics.resetToHeld(sock.x, sock.y, sock.z);
+    this.effects.ballMesh.position.copy(sock);
     this.effects.ballMesh.quaternion.copy(this.physics.quat);
-    this.input.resetAim(clearManualAim);
     if (this.phase === 'playing') {
-      this.input.setCanShoot(!this.hoop.backboardShattered);
+      this.input.setState(true, !this.hoop.backboardShattered, false);
     }
   }
 
-  // --- Shot Execution & Outcome ---
+  // --- Input Hooks ---
 
-  private handleShotRelease(release: ShotInputRelease): void {
-    if (this.phase !== 'playing' || this.shotInFlight || this.hoop.backboardShattered) return;
+  private handleChargeStart(): { canDunk: boolean } {
+    if (this.settings.mode === 'match3v3') {
+      const canDunk = this.match3v3.canUserDunkNow();
+      return { canDunk };
+    }
+    return { canDunk: this.canSoloDunkNow() };
+  }
 
-    const startPos = this.getShooterBallHoldPosition();
-    const aimTarget = this.lockedChargeTarget
-      ? { mode: this.lockedChargeTarget.mode, point: this.lockedChargeTarget.point.clone() }
-      : this.resolveCursorAimTarget();
-    this.lockedChargeTarget = null;
+  private handleShotRelease(release: PureTimingRelease): void {
+    if (this.phase !== 'playing' || this.hoop.backboardShattered) return;
 
-    const { velocity, spin, arcPeakMeters, lateralErrorMeters } = this.computeAimedShot(
-      startPos,
-      aimTarget,
-      release.powerMultiplier
+    if (this.settings.mode === 'match3v3') {
+      const powerMult = this.input.computePowerMultiplier(release.releasePct);
+      this.match3v3.executeUserShotRelease(release.releasePct, release.isDunk, powerMult, this.wind.x, this.wind.z);
+      return;
+    }
+
+    if (this.shotInFlight || this.soloDunkActive) return;
+
+    // Solo mode pure-timing release
+    if (release.isDunk && this.canSoloDunkNow()) {
+      this.startSoloDunk(release.releasePct);
+      return;
+    }
+
+    this.soloAnimState = 'jumpshot';
+    this.soloActionTimer = 0;
+    this.shooterFacingYaw = Math.atan2(HOOP.rimCenterX - this.shooterX, HOOP.rimCenterZ - this.shooterZ);
+    this.soloPlayer.group.position.set(this.shooterX, 0, this.shooterZ);
+    this.soloPlayer.group.rotation.y = this.shooterFacingYaw;
+
+    const releasePos = this.soloPlayer.getBallSocketWorldPosition(this.tmpVec, 'shoot');
+    releasePos.y = Math.max(2.38, releasePos.y);
+
+    const dist = Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
+    const isNaturalBankAngle =
+      Math.abs(this.shooterX) >= 2.1 && dist <= 5.3 && Math.abs(this.shooterZ - HOOP.rimCenterZ) >= 1.8;
+    const target = isNaturalBankAngle
+      ? new THREE.Vector3(Math.sign(this.shooterX) * 0.24, 3.30, HOOP.backboardFrontZ + BALL.radius)
+      : new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ);
+
+    const sol = solveShotToTarget(releasePos, target, isNaturalBankAngle, this.wind.x, this.wind.z);
+    const powerMult = this.input.computePowerMultiplier(release.releasePct);
+    const velocity = new THREE.Vector3(
+      sol.velocity.x * powerMult,
+      sol.velocity.y * (1.0 + (powerMult - 1.0) * 0.72),
+      sol.velocity.z * powerMult
     );
 
     this.shotInFlight = true;
-    this.shotDeadWaitTimer = 0;
     this.shotLaunchedWhileTimePositive =
       this.settings.mode === 'freestyle' || this.settings.mode === 'suddendeath' || this.timeRemaining > 0;
     this.shotReleasePct = release.releasePct;
-    this.shotAimErrorMeters = release.isSwipe ? release.swipeAimOffsetX : lateralErrorMeters;
-    this.shotArcPeakMeters = arcPeakMeters;
-    this.shotDistanceMeters = Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
+    this.shotArcPeakMeters = sol.arcPeakMeters;
+    this.shotDistanceMeters = dist;
     this.shotWasMoneyBall = this.getCurrentMoneyBallActive();
-
-    // Classify release timing quality
-    const sweetDiff = Math.abs(release.releasePct - this.input.sweetSpotCenter);
-    const hw = this.input.sweetSpotHalfWidth;
-    if (sweetDiff <= hw * 0.55) {
-      this.shotQuality = 'perfect';
-    } else if (sweetDiff <= hw * 1.15) {
-      this.shotQuality = 'great';
-    } else if (sweetDiff <= hw * 2.0) {
-      this.shotQuality = 'good';
-    } else {
-      this.shotQuality = release.releasePct < this.input.sweetSpotCenter ? 'early' : 'late';
-    }
+    this.shotQuality = this.classifyShotQuality(release.releasePct, this.input.sweetSpotHalfWidth);
 
     this.attempts++;
     this.releaseJumpLift = BALL.jumpLiftMeters;
-    this.releaseFovBoost = 3.2;
+    this.releaseFovBoost = 3.0;
 
-    this.input.setCanShoot(false);
-    this.physics.launch(startPos, velocity, spin);
-    this.effects.spawnChalkPuff(startPos);
+    this.input.setState(true, false, false);
+    this.physics.launch(releasePos, velocity, sol.spin);
+    this.effects.spawnChalkPuff(releasePos);
     this.sound.playRelease();
     this.emitSnapshot();
   }
+
+  private startSoloDunk(releasePct: number): void {
+    this.soloDunkActive = true;
+    this.soloDunkProgress = 0;
+    this.soloDunkScored = false;
+    this.soloDunkStartPos.set(this.shooterX, 0, this.shooterZ);
+    this.soloAnimState = 'dunk';
+    this.soloActionTimer = 0;
+    this.shotReleasePct = releasePct;
+    this.shotQuality = this.classifyShotQuality(releasePct, this.input.sweetSpotHalfWidth);
+    this.shotDistanceMeters = Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
+    this.shotArcPeakMeters = 3.6;
+    this.attempts++;
+    this.input.setState(true, false, false);
+    this.sound.playRelease();
+  }
+
+  private classifyShotQuality(releasePct: number, halfWidth: number): ShotQuality {
+    const sweetDiff = Math.abs(releasePct - this.input.sweetSpotCenter);
+    if (sweetDiff <= halfWidth * 0.55) return 'perfect';
+    if (sweetDiff <= halfWidth * 1.15) return 'great';
+    if (sweetDiff <= halfWidth * 2.0) return 'good';
+    return releasePct < this.input.sweetSpotCenter ? 'early' : 'late';
+  }
+
+  // --- 3v3 Host Callbacks ---
+
+  private handle3v3ShotReleased(info: {
+    shooter: PlayerEntity;
+    isDunk: boolean;
+    releasePct: number;
+    shotQuality: ShotQuality;
+    contestPct: number;
+    contestTier: ContestTier;
+    distanceMeters: number;
+    arcPeakMeters: number;
+  }): void {
+    this.pending3v3Shot = {
+      scorerTeam: info.shooter.team,
+      isDunk: info.isDunk,
+      releasePct: info.releasePct,
+      shotQuality: info.shotQuality,
+      contestPct: info.contestPct,
+      contestTier: info.contestTier,
+      distanceMeters: info.distanceMeters,
+      arcPeakMeters: info.arcPeakMeters,
+    };
+    if (info.shooter.team === 'home') {
+      this.attempts++;
+      this.releaseJumpLift = info.isDunk ? 0.55 : BALL.jumpLiftMeters;
+      this.releaseFovBoost = info.isDunk ? 4.2 : 2.6;
+    }
+    this.sound.playRelease();
+    this.emitSnapshot();
+  }
+
+  private handle3v3Block(blocker: PlayerEntity): void {
+    this.sound.playBlockSwat();
+    this.effects.spawnRimSparks(this.physics.pos, 18);
+    this.screenShake = Math.max(this.screenShake, 0.45);
+    this.showTransientCallout('火鍋封蓋 BLOCKED!', `#${blocker.number} 霸氣阻攻`, false);
+  }
+
+  private handle3v3Steal(stealer: PlayerEntity): void {
+    this.sound.playPassWhoosh();
+    this.showTransientCallout('抄截成功 STEAL!', `#${stealer.number} 發動快攻`, false);
+  }
+
+  private handle3v3Rebound(player: PlayerEntity, isOffensive: boolean): void {
+    this.sound.playBounce(3.2);
+    if (player.team === 'home') {
+      this.showTransientCallout(
+        isOffensive ? '進攻籃板!' : '防守籃板!',
+        isOffensive ? '二次進攻機會' : '帶球或傳球至三分線外洗球',
+        false
+      );
+    }
+  }
+
+  private handle3v3DunkComplete(dunker: PlayerEntity, points: number, assist: boolean): void {
+    this.sound.playDunkSlam();
+    this.hoop.applyRimImpulse(8.0);
+    this.hoop.net.impulseBurst(0.036);
+    this.effects.spawnRimSparks(new THREE.Vector3(0, HOOP.rimCenterY, HOOP.rimCenterZ), 30);
+    this.screenShake = Math.max(this.screenShake, 0.72);
+
+    const isHome = dunker.team === 'home';
+    let triggerShatter = false;
+
+    if (isHome) {
+      this.makes++;
+      this.score += points;
+      this.streak++;
+      if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+      triggerShatter = this.overdrive >= 100 && !this.hoop.backboardShattered;
+      if (triggerShatter) {
+        this.executeOverdriveShatter(
+          new THREE.Vector3(0, HOOP.backboardCenterY - 0.12, HOOP.backboardFrontZ),
+          new THREE.Vector3(0, -1.2, -8.2)
+        );
+      } else {
+        this.overdrive = Math.min(100, this.overdrive + 42);
+        if (this.overdrive >= 100) {
+          this.sound.playOverdriveReady();
+          this.arena.jumbotron.flashBanner('OVERDRIVE CHARGED!', 'NEXT MAKE SHATTERS GLASS!', 2.2);
+        }
+      }
+      this.sound.playCrowdCheer(3);
+      this.arena.triggerCelebrationFlash(12);
+    } else {
+      this.streak = 0;
+      this.sound.playCrowdOoh();
+    }
+
+    const meta = this.pending3v3Shot;
+    this.lastShot = {
+      id: ++this.shotIdCounter,
+      made: true,
+      isSwish: false,
+      isBankShot: false,
+      isMoneyBall: false,
+      isBuzzerBeater: false,
+      isShatter: triggerShatter,
+      isDunk: true,
+      pointsAwarded: points,
+      distanceMeters: meta?.distanceMeters ?? 1.8,
+      entryAngleDeg: 85,
+      releasePct: meta?.releasePct ?? 0.78,
+      shotQuality: meta?.shotQuality ?? 'perfect',
+      contestPct: meta?.contestPct ?? 0,
+      contestTier: meta?.contestTier ?? 'open',
+      arcPeakMeters: 3.6,
+      streakAfter: this.streak,
+      calloutTitle: triggerShatter ? '破框暴扣 RIM-BREAKER!' : isHome ? '暴扣得分 SLAM DUNK!' : '對手暴扣!',
+      calloutSubtitle: `${isHome ? 'BREAKERS' : 'TITANS'} +${points}${assist ? ' • 助攻配合' : ''}`,
+      scorerTeam: dunker.team,
+    };
+    this.arena.jumbotron.flashBanner(
+      triggerShatter ? 'SHATTER SLAM!' : isHome ? 'SLAM DUNK!' : 'TITANS DUNK',
+      `${this.match3v3.homeScore + (isHome ? points : 0)} - ${this.match3v3.awayScore + (isHome ? 0 : points)}`,
+      2.0
+    );
+    this.emitSnapshot();
+  }
+
+  private handle3v3GameOver(winner: TeamId): void {
+    this.phase = 'gameover';
+    this.input.setState(false, false, false);
+    this.sound.playBuzzer();
+    this.hoop.flashBuzzer(2.2);
+    if (winner === 'home') {
+      this.highScores.match3v3 = (this.highScores.match3v3 ?? 0) + 1;
+      this.saveHighScores();
+      this.effects.triggerConfetti(new THREE.Vector3(0, 3.6, 4.0));
+      this.sound.playCrowdCheer(3);
+      this.arena.jumbotron.flashBanner('VICTORY!', `BREAKERS ${this.match3v3.homeScore} - ${this.match3v3.awayScore}`, 3.5);
+    } else {
+      this.arena.jumbotron.flashBanner('FINAL', `TITANS ${this.match3v3.awayScore} - ${this.match3v3.homeScore}`, 3.5);
+    }
+    this.emitSnapshot();
+  }
+
+  private showTransientCallout(title: string, subtitle: string, isMiss: boolean): void {
+    const prev = this.lastShot;
+    this.lastShot = {
+      id: ++this.shotIdCounter,
+      made: !isMiss,
+      isSwish: false,
+      isBankShot: false,
+      isMoneyBall: false,
+      isBuzzerBeater: false,
+      isShatter: false,
+      isDunk: false,
+      pointsAwarded: 0,
+      distanceMeters: prev?.distanceMeters ?? 0,
+      entryAngleDeg: prev?.entryAngleDeg ?? 0,
+      releasePct: prev?.releasePct ?? 0.78,
+      shotQuality: prev?.shotQuality ?? 'good',
+      contestPct: this.currentContestPct,
+      contestTier: this.currentContestTier,
+      arcPeakMeters: prev?.arcPeakMeters ?? 0,
+      streakAfter: this.streak,
+      calloutTitle: title,
+      calloutSubtitle: subtitle,
+    };
+    this.emitSnapshot();
+  }
+
+  // --- Shared Overdrive Shatter ---
+
+  private executeOverdriveShatter(impactPt: THREE.Vector3, impactVel: THREE.Vector3): void {
+    this.overdrive = 0;
+    this.shatterCount++;
+    if (this.settings.mode === 'rimbreaker') {
+      this.timeRemaining += 5.0;
+    }
+    this.hoop.triggerBackboardShatter(impactPt, impactVel);
+    this.effects.spawnRimSparks(new THREE.Vector3(0, HOOP.rimCenterY, HOOP.rimCenterZ), 36);
+    this.effects.triggerConfetti(new THREE.Vector3(0, 3.8, 2.0));
+    this.sound.playGlassShatter();
+    this.sound.playCrowdCheer(3);
+    this.arena.triggerCelebrationFlash(14);
+    this.arena.jumbotron.flashBanner('GLASS SHATTERED!', 'RIM-BREAKER!', 3.2);
+    this.slowMoTimer = 1.45;
+    this.glassResetTimer = 3.5;
+    this.screenShake = 1.0;
+  }
+
+  // --- Physics Score / Dead Callbacks ---
 
   private handleScore(info: {
     isSwish: boolean;
@@ -772,6 +975,84 @@ export class GameEngine {
     entryPos: THREE.Vector3;
     entryVel: THREE.Vector3;
   }): void {
+    if (this.settings.mode === 'match3v3') {
+      const scored = this.match3v3.onBallScored();
+      if (!scored) return;
+
+      const isHome = scored.scorerTeam === 'home';
+      let triggerShatter = false;
+
+      if (isHome) {
+        this.makes++;
+        this.score += scored.points;
+        this.streak++;
+        if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+        if (info.isSwish) this.swishes++;
+
+        triggerShatter = this.overdrive >= 100 && !this.hoop.backboardShattered;
+        if (triggerShatter) {
+          this.executeOverdriveShatter(
+            new THREE.Vector3(info.entryPos.x * 0.4, HOOP.backboardCenterY - 0.12, HOOP.backboardFrontZ),
+            new THREE.Vector3(info.entryVel.x, info.entryVel.y, -7.5)
+          );
+        } else {
+          this.overdrive = Math.min(100, this.overdrive + (info.isSwish ? 35 : 26));
+          if (this.overdrive >= 100) {
+            this.sound.playOverdriveReady();
+            this.arena.jumbotron.flashBanner('OVERDRIVE CHARGED!', 'NEXT MAKE SHATTERS GLASS!', 2.2);
+          }
+          this.sound.playSwish(info.isSwish);
+          this.sound.playCrowdCheer(this.streak >= 3 || scored.points === 3 ? 2 : 1);
+          this.arena.triggerCelebrationFlash(scored.points === 3 ? 9 : 5);
+        }
+      } else {
+        this.streak = 0;
+        this.sound.playSwish(false);
+        this.sound.playCrowdOoh();
+      }
+
+      const meta = this.pending3v3Shot;
+      this.pending3v3Shot = null;
+      this.lastShot = {
+        id: ++this.shotIdCounter,
+        made: true,
+        isSwish: info.isSwish,
+        isBankShot: info.isBankShot,
+        isMoneyBall: false,
+        isBuzzerBeater: false,
+        isShatter: triggerShatter,
+        isDunk: false,
+        pointsAwarded: scored.points,
+        distanceMeters: meta?.distanceMeters ?? 6.5,
+        entryAngleDeg: info.entryAngleDeg,
+        releasePct: meta?.releasePct ?? 0.78,
+        shotQuality: meta?.shotQuality ?? 'great',
+        contestPct: meta?.contestPct ?? 0,
+        contestTier: meta?.contestTier ?? 'open',
+        arcPeakMeters: meta?.arcPeakMeters ?? 4.6,
+        streakAfter: this.streak,
+        calloutTitle: triggerShatter
+          ? '破框碎板 RIM-BREAKER!'
+          : isHome
+            ? info.isSwish
+              ? '空心入網 SWISH!'
+              : info.isBankShot
+                ? '精準擦板 BANK!'
+                : '命中得分!'
+            : '對手得分!',
+        calloutSubtitle: `${isHome ? 'BREAKERS' : 'TITANS'} +${scored.points}${scored.isAssist ? ' • 助攻' : ''}`,
+        scorerTeam: scored.scorerTeam,
+      };
+      this.arena.jumbotron.flashBanner(
+        isHome ? `+${scored.points} BREAKERS` : `+${scored.points} TITANS`,
+        `${this.match3v3.homeScore} - ${this.match3v3.awayScore}`,
+        1.8
+      );
+      this.emitSnapshot();
+      return;
+    }
+
+    // Solo Modes
     this.makes++;
     this.streak++;
     if (this.streak > this.bestStreak) this.bestStreak = this.streak;
@@ -791,7 +1072,6 @@ export class GameEngine {
     const mult = this.settings.mode === 'rimbreaker' ? this.spotMultiplier : 1;
     let pointsAwarded = basePts * mult;
 
-    // Swish / Bank / Perfect bonus in Rim-Breaker & Survival
     if (this.settings.mode === 'rimbreaker' || this.settings.mode === 'suddendeath') {
       if (info.isSwish) pointsAwarded += 1;
       if (info.isBankShot && this.physics.didHitShooterSquare) pointsAwarded += 1;
@@ -799,37 +1079,15 @@ export class GameEngine {
     }
     if (isBuzzerBeater) pointsAwarded += 3;
 
-    // Overdrive Shatter Check!
     const triggerShatter = this.overdrive >= 100 && !this.hoop.backboardShattered;
     if (triggerShatter) {
-      this.overdrive = 0;
-      this.shatterCount++;
       pointsAwarded += 10;
-      if (this.settings.mode === 'rimbreaker') {
-        this.timeRemaining += 5.0;
-      }
-
-      // Launch dramatic glass shatter + slow-mo + shake + confetti + roar
-      const impactPt = new THREE.Vector3(
-        info.entryPos.x * 0.4,
-        HOOP.backboardCenterY - 0.12,
-        HOOP.backboardFrontZ
+      this.executeOverdriveShatter(
+        new THREE.Vector3(info.entryPos.x * 0.4, HOOP.backboardCenterY - 0.12, HOOP.backboardFrontZ),
+        new THREE.Vector3(info.entryVel.x, info.entryVel.y, -7.5)
       );
-      const impactVel = new THREE.Vector3(info.entryVel.x, info.entryVel.y, -7.5);
-      this.hoop.triggerBackboardShatter(impactPt, impactVel);
-      this.effects.spawnRimSparks(new THREE.Vector3(0, HOOP.rimCenterY, HOOP.rimCenterZ), 36);
-      this.effects.triggerConfetti(new THREE.Vector3(0, 3.8, 2.0));
-      this.sound.playGlassShatter();
-      this.sound.playCrowdCheer(3);
-      this.arena.triggerCelebrationFlash(14);
-      this.arena.jumbotron.flashBanner('GLASS SHATTERED!', '+10 PTS  •  RIM-BREAKER', 3.2);
-      this.slowMoTimer = 1.45;
-      this.glassResetTimer = 3.5;
-      this.screenShake = 1.0;
     } else {
-      // Normal make Overdrive build
-      const gain =
-        (info.isSwish ? 35 : info.isBankShot ? 34 : 25) * (this.spotMultiplier >= 2 ? 1.35 : 1);
+      const gain = (info.isSwish ? 35 : info.isBankShot ? 34 : 25) * (this.spotMultiplier >= 2 ? 1.35 : 1);
       const wasReady = this.overdrive >= 100;
       this.overdrive = Math.min(100, this.overdrive + gain);
       if (!wasReady && this.overdrive >= 100) {
@@ -864,7 +1122,6 @@ export class GameEngine {
       this.saveHighScores();
     }
 
-    // Callout label
     let calloutTitle = '命中得分!';
     if (triggerShatter) calloutTitle = '破框碎板 RIM-BREAKER!';
     else if (isBuzzerBeater) calloutTitle = '壓哨絕殺 BUZZER BEATER!';
@@ -886,12 +1143,14 @@ export class GameEngine {
       isMoneyBall: this.shotWasMoneyBall,
       isBuzzerBeater,
       isShatter: triggerShatter,
+      isDunk: false,
       pointsAwarded,
       distanceMeters: this.shotDistanceMeters,
       entryAngleDeg: info.entryAngleDeg,
       releasePct: this.shotReleasePct,
       shotQuality: this.shotQuality,
-      aimErrorMeters: this.shotAimErrorMeters,
+      contestPct: 0,
+      contestTier: 'open',
       arcPeakMeters: this.shotArcPeakMeters,
       streakAfter: this.streak,
       calloutTitle,
@@ -901,11 +1160,53 @@ export class GameEngine {
     if (this.settings.mode === 'suddendeath') {
       this.sdStage++;
     }
-
     this.emitSnapshot();
   }
 
   private handleShotDead(): void {
+    if (this.settings.mode === 'match3v3') {
+      this.shotInFlight = false;
+      if (!this.physics.hasScoredCurrentShot) {
+        const meta = this.pending3v3Shot;
+        if (meta && meta.scorerTeam === 'home') {
+          this.streak = 0;
+          this.sound.playCrowdOoh();
+          this.lastShot = {
+            id: ++this.shotIdCounter,
+            made: false,
+            isSwish: false,
+            isBankShot: false,
+            isMoneyBall: false,
+            isBuzzerBeater: false,
+            isShatter: false,
+            isDunk: false,
+            pointsAwarded: 0,
+            distanceMeters: meta.distanceMeters,
+            entryAngleDeg: 0,
+            releasePct: meta.releasePct,
+            shotQuality: meta.shotQuality,
+            contestPct: meta.contestPct,
+            contestTier: meta.contestTier,
+            arcPeakMeters: meta.arcPeakMeters,
+            streakAfter: 0,
+            calloutTitle: '惜敗彈框',
+            calloutSubtitle:
+              meta.shotQuality === 'early'
+                ? '出手過早 (偏短)'
+                : meta.shotQuality === 'late'
+                  ? '出手過晚 (偏長)'
+                  : '爭搶籃板!',
+            scorerTeam: 'home',
+          };
+        }
+        this.pending3v3Shot = null;
+        this.match3v3.onBallMissedOrDead();
+      }
+      this.emitSnapshot();
+      return;
+    }
+
+    // Solo modes
     this.shotInFlight = false;
     const missed = !this.physics.hasScoredCurrentShot;
 
@@ -919,12 +1220,10 @@ export class GameEngine {
 
       const missReason =
         this.shotQuality === 'early'
-          ? '出手過早 (偏短)'
+          ? '出手過早 (力道不足)'
           : this.shotQuality === 'late'
-            ? '出手過晚 (偏長)'
-            : Math.abs(this.shotAimErrorMeters) > 0.16
-              ? '左右瞄準偏移'
-              : '彈框而出';
+            ? '出手過晚 (力道過猛)'
+            : '彈框而出';
 
       this.lastShot = {
         id: ++this.shotIdCounter,
@@ -934,12 +1233,14 @@ export class GameEngine {
         isMoneyBall: this.shotWasMoneyBall,
         isBuzzerBeater: false,
         isShatter: false,
+        isDunk: false,
         pointsAwarded: 0,
         distanceMeters: this.shotDistanceMeters,
         entryAngleDeg: 0,
         releasePct: this.shotReleasePct,
         shotQuality: this.shotQuality,
-        aimErrorMeters: this.shotAimErrorMeters,
+        contestPct: 0,
+        contestTier: 'open',
         arcPeakMeters: this.shotArcPeakMeters,
         streakAfter: 0,
         calloutTitle: '惜敗彈框',
@@ -947,9 +1248,8 @@ export class GameEngine {
       };
     }
 
-    // Check mode termination or advance to next ball / spot
     if (this.settings.mode === 'suddendeath' && this.lives <= 0) {
-      this.triggerGameOver();
+      this.triggerSoloGameOver();
       return;
     }
 
@@ -959,7 +1259,7 @@ export class GameEngine {
         this.rackBallIndex = 0;
         this.rackIndex++;
         if (this.rackIndex >= THREE_POINT_SPOTS.length) {
-          this.triggerGameOver();
+          this.triggerSoloGameOver();
           return;
         }
         this.prepareSpotForCurrentMode(false);
@@ -967,12 +1267,12 @@ export class GameEngine {
         this.syncDisplayedBallSkin();
       }
       if (this.timeRemaining <= 0) {
-        this.triggerGameOver();
+        this.triggerSoloGameOver();
         return;
       }
     } else if (this.settings.mode === 'rimbreaker') {
       if (this.timeRemaining <= 0) {
-        this.triggerGameOver();
+        this.triggerSoloGameOver();
         return;
       }
       if (!missed) {
@@ -985,17 +1285,14 @@ export class GameEngine {
     }
 
     if (this.glassResetTimer <= 0) {
-      this.resetBallToShooter();
-    } else {
-      // Wait for glass shatter animation to finish resetting before unlocking next shot
-      this.shotDeadWaitTimer = this.glassResetTimer;
+      this.resetSoloBallToPlayer();
     }
     this.emitSnapshot();
   }
 
-  private triggerGameOver(): void {
+  private triggerSoloGameOver(): void {
     this.phase = 'gameover';
-    this.input.setCanShoot(false);
+    this.input.setState(false, false, false);
     this.sound.playBuzzer();
     this.hoop.flashBuzzer(2.0);
     if (this.score >= 15) {
@@ -1005,7 +1302,33 @@ export class GameEngine {
     this.emitSnapshot();
   }
 
-  // --- Main Loop & Camera ---
+  // --- Solo Player Sync ---
+
+  private syncSoloPlayerPose(dt: number, moveSpeed: number, chargeProgress: number): void {
+    this.soloPlayer.group.position.set(this.shooterX, 0, this.shooterZ);
+    this.soloPlayer.group.rotation.y = this.shooterFacingYaw;
+
+    const res = this.soloPlayer.updateAnimation(dt, {
+      state: this.soloAnimState,
+      moveSpeed,
+      chargeProgress,
+      actionTimer: this.soloActionTimer,
+      hasBall: !this.shotInFlight,
+      dribbleHand: -1,
+      isUserControlled: true,
+      staminaPct: 100,
+    });
+    this.soloDribbleBounceProg = res.dribbleBounceProgress;
+    if (!this.shotInFlight && !this.soloDunkActive && res.didDribbleBounce) {
+      const now = performance.now();
+      if (now - this.lastDribbleSfxTime > 170) {
+        this.lastDribbleSfxTime = now;
+        this.sound.playBounce(2.0);
+      }
+    }
+  }
+
+  // --- Main Loop & Frame Update ---
 
   private loop = (nowMs: number): void => {
     if (this.disposed) return;
@@ -1019,7 +1342,7 @@ export class GameEngine {
   };
 
   private update(dt: number, timeSec: number): void {
-    // 1. Time scale for dramatic slow-mo shatter
+    // 1. Slow-mo shatter time scale
     let timeScale = 1.0;
     if (this.slowMoTimer > 0) {
       this.slowMoTimer = Math.max(0, this.slowMoTimer - dt);
@@ -1027,18 +1350,18 @@ export class GameEngine {
       timeScale = t < 0.7 ? 0.24 : 0.24 + ((t - 0.7) / 0.3) * 0.76;
     }
 
-    // 2. Glass restore countdown after shatter
+    // 2. Glass restore countdown
     if (this.glassResetTimer > 0) {
       this.glassResetTimer = Math.max(0, this.glassResetTimer - dt);
       if (this.glassResetTimer === 0) {
         this.hoop.resetGlass();
-        if (this.phase === 'playing' && !this.shotInFlight) {
-          this.resetBallToShooter();
+        if (this.phase === 'playing' && this.settings.mode !== 'match3v3' && !this.shotInFlight) {
+          this.resetSoloBallToPlayer();
         }
       }
     }
 
-    // 3. Game clock countdown
+    // 3. Solo game clock countdown
     if (this.phase === 'playing' && (this.settings.mode === 'rimbreaker' || this.settings.mode === 'threepoint')) {
       if (this.timeRemaining > 0) {
         this.timeRemaining = Math.max(0, this.timeRemaining - dt);
@@ -1050,51 +1373,187 @@ export class GameEngine {
         if (this.timeRemaining === 0) {
           this.sound.playBuzzer();
           this.hoop.flashBuzzer(1.6);
-          if (!this.shotInFlight) {
-            this.triggerGameOver();
+          if (!this.shotInFlight && !this.soloDunkActive) {
+            this.triggerSoloGameOver();
           }
         }
       }
     }
 
-    // 4. Input & Freestyle movement
-    if (this.phase === 'playing') {
-      this.input.update(dt);
-
-      if (this.settings.mode === 'freestyle' && !this.shotInFlight && !this.input.isCharging) {
-        const mv = this.input.getFreestyleMoveVector();
-        if (mv.x !== 0 || mv.z !== 0) {
-          this.shooterX = Math.max(-7.1, Math.min(7.1, this.shooterX + mv.x * dt * 4.4));
-          this.shooterZ = Math.max(2.3, Math.min(12.8, this.shooterZ + mv.z * dt * 4.4));
-          // Prevent standing inside stanchion/under basket cylinder
-          const dRim = Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
-          if (dRim < 1.35) {
-            const push = (1.35 - dRim) / Math.max(0.01, dRim);
-            this.shooterX += (this.shooterX - HOOP.rimCenterX) * push;
-            this.shooterZ += (this.shooterZ - HOOP.rimCenterZ) * push;
-          }
-          this.spotIsThree = this.computeIsThreePointer(this.shooterX, this.shooterZ);
-          this.spotMultiplier = Math.hypot(this.shooterX, this.shooterZ - HOOP.rimCenterZ) >= 10.5 ? 2 : 1;
-          this.spotLabel = this.spotIsThree ? '自由三分位置' : '自由中距離';
-          this.cachedIdealKey = '';
-        }
-      }
-    }
-
-    // Decay release jump & FOV punch
+    // Decay transient camera effects
     this.releaseJumpLift = Math.max(0, this.releaseJumpLift - dt * 1.1);
     this.releaseFovBoost = Math.max(0, this.releaseFovBoost - dt * 6.5);
     this.screenShake = Math.max(0, this.screenShake - dt * 1.4);
 
-    // 5. Hold ball at shooter hand when not in flight
-    if (!this.shotInFlight) {
-      const holdPos = this.getShooterBallHoldPosition();
-      this.physics.pos.copy(holdPos);
-      this.effects.ballMesh.position.copy(holdPos);
-      this.effects.ballMesh.quaternion.copy(this.physics.quat);
+    // 4. Mode-specific update
+    if (this.phase === 'title') {
+      // Gentle warmup dribbling animation on title screen
+      this.match3v3.players.forEach((p, idx) => {
+        p.model.updateAnimation(dt, {
+          state: idx === 0 ? 'dribble' : idx >= 3 ? 'defense' : 'idle',
+          moveSpeed: 0,
+          chargeProgress: 0,
+          actionTimer: 0,
+          hasBall: idx === 0,
+          isUserControlled: false,
+          staminaPct: 100,
+        });
+      });
+      const pg = this.match3v3.players[0];
+      pg.model.getBallSocketWorldPosition(this.tmpVec, 'dribble', 0.25);
+      this.effects.ballMesh.position.copy(this.tmpVec);
+    } else if (this.settings.mode === 'match3v3') {
+      // Update dynamic contest & input state
+      const activeUser = this.match3v3.getActiveUserPlayer();
+      const contest = this.match3v3.computeContest(activeUser);
+      this.currentContestPct = contest.pct;
+      this.currentContestTier = contest.tier;
+      this.input.setDynamicSweetSpotHalfWidth(contest.sweetSpotHalfWidth);
+
+      if (this.phase === 'playing') {
+        const canShootNow = this.match3v3.canUserShootNow() && !this.hoop.backboardShattered;
+        this.input.setState(true, canShootNow || this.input.isCharging, !this.match3v3.isUserOnOffense());
+        this.input.update(dt);
+
+        const mv = this.input.getMoveVector();
+        this.match3v3.update(
+          dt * timeScale,
+          mv,
+          this.input.isSprinting,
+          this.input.isCharging,
+          this.input.currentMeterValue,
+          this.wind.x,
+          this.wind.z
+        );
+      }
+    } else {
+      // Solo modes
+      this.currentContestPct = 0;
+      this.currentContestTier = 'open';
+      this.input.setDynamicSweetSpotHalfWidth(this.settings.difficulty === 'pro' ? 0.056 : 0.088);
+      this.soloActionTimer += dt;
+
+      if (this.phase === 'playing') {
+        this.input.update(dt);
+
+        if (this.soloDunkActive) {
+          this.soloDunkProgress += dt / 0.48;
+          const t = Math.min(1, this.soloDunkProgress);
+          this.shooterX = this.soloDunkStartPos.x + (HOOP.rimCenterX - this.soloDunkStartPos.x) * t;
+          this.shooterZ = this.soloDunkStartPos.z + (HOOP.rimCenterZ + 0.55 - this.soloDunkStartPos.z) * t;
+          this.soloAnimState = 'dunk';
+          this.syncSoloPlayerPose(dt, 0, t);
+          const dPos = this.soloPlayer.getBallSocketWorldPosition(this.tmpVec, 'dunk');
+          this.physics.resetToHeld(dPos.x, dPos.y, dPos.z);
+          this.effects.ballMesh.position.copy(dPos);
+
+          if (t >= 0.72 && !this.soloDunkScored) {
+            this.soloDunkScored = true;
+            this.makes++;
+            this.score += 2;
+            this.streak++;
+            if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+            this.sound.playDunkSlam();
+            this.hoop.applyRimImpulse(8.0);
+            this.hoop.net.impulseBurst(0.036);
+            this.effects.spawnRimSparks(new THREE.Vector3(0, HOOP.rimCenterY, HOOP.rimCenterZ), 30);
+            this.screenShake = Math.max(this.screenShake, 0.72);
+            const triggerShatter = this.overdrive >= 100 && !this.hoop.backboardShattered;
+            if (triggerShatter) {
+              this.executeOverdriveShatter(
+                new THREE.Vector3(0, HOOP.backboardCenterY - 0.12, HOOP.backboardFrontZ),
+                new THREE.Vector3(0, -1.2, -8.2)
+              );
+            } else {
+              this.overdrive = Math.min(100, this.overdrive + 40);
+            }
+            this.lastShot = {
+              id: ++this.shotIdCounter,
+              made: true,
+              isSwish: false,
+              isBankShot: false,
+              isMoneyBall: false,
+              isBuzzerBeater: false,
+              isShatter: triggerShatter,
+              isDunk: true,
+              pointsAwarded: 2,
+              distanceMeters: this.shotDistanceMeters,
+              entryAngleDeg: 85,
+              releasePct: this.shotReleasePct,
+              shotQuality: this.shotQuality,
+              contestPct: 0,
+              contestTier: 'open',
+              arcPeakMeters: 3.6,
+              streakAfter: this.streak,
+              calloutTitle: triggerShatter ? '破框暴扣 RIM-BREAKER!' : '暴扣得分 SLAM DUNK!',
+              calloutSubtitle: '+2 分 • 強勢灌籃',
+            };
+          }
+
+          if (this.soloDunkProgress >= 1.0) {
+            this.soloDunkActive = false;
+            this.shooterX = 0;
+            this.shooterZ = 5.85;
+            this.shooterFacingYaw = Math.PI;
+            this.resetSoloBallToPlayer();
+            this.emitSnapshot();
+          }
+        } else if (this.settings.mode === 'freestyle' && !this.shotInFlight && !this.input.isCharging) {
+          const mv = this.input.getMoveVector();
+          const speed = this.input.isSprinting ? 5.6 : 4.4;
+          if (Math.hypot(mv.x, mv.z) > 0.05) {
+            this.shooterX = Math.max(-7.1, Math.min(7.1, this.shooterX + mv.x * dt * speed));
+            this.shooterZ = Math.max(2.0, Math.min(12.8, this.shooterZ + mv.z * dt * speed));
+            const dRim = Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
+            if (dRim < 1.25) {
+              const push = (1.25 - dRim) / Math.max(0.01, dRim);
+              this.shooterX += (this.shooterX - HOOP.rimCenterX) * push;
+              this.shooterZ += (this.shooterZ - HOOP.rimCenterZ) * push;
+            }
+            this.spotIsThree = this.computeIsThreePointer(this.shooterX, this.shooterZ);
+            this.spotMultiplier = Math.hypot(this.shooterX, this.shooterZ - HOOP.rimCenterZ) >= 10.5 ? 2 : 1;
+            this.spotLabel = this.canSoloDunkNow() ? '禁區切入 (可灌籃!)' : this.spotIsThree ? '自由三分位置' : '自由中距離';
+            this.soloMoveSpeed = speed;
+          } else {
+            this.soloMoveSpeed = 0;
+          }
+          this.shooterFacingYaw = Math.atan2(HOOP.rimCenterX - this.shooterX, HOOP.rimCenterZ - this.shooterZ);
+        } else {
+          this.soloMoveSpeed = 0;
+        }
+      }
+
+      if (!this.soloDunkActive) {
+        if (this.input.isCharging) {
+          this.soloAnimState = 'jumpshot';
+        } else if (this.shotInFlight && this.soloActionTimer < 0.65) {
+          this.soloAnimState = 'jumpshot';
+        } else if (this.shotInFlight) {
+          this.soloAnimState = 'idle';
+        } else {
+          this.soloAnimState = 'dribble';
+        }
+        const chargeProg = this.input.isCharging
+          ? this.input.currentMeterValue
+          : this.shotInFlight
+            ? 0.95
+            : 0;
+        this.syncSoloPlayerPose(dt, this.soloMoveSpeed, chargeProg);
+        if (!this.shotInFlight) {
+          const sockMode = this.input.isCharging ? 'shoot' : 'dribble';
+          const sockPos = this.soloPlayer.getBallSocketWorldPosition(
+            this.tmpVec,
+            sockMode,
+            this.soloDribbleBounceProg
+          );
+          this.physics.pos.copy(sockPos);
+          this.effects.ballMesh.position.copy(sockPos);
+          this.effects.ballMesh.quaternion.copy(this.physics.quat);
+        }
+      }
     }
 
-    // 6. Step 240Hz Ball + Verlet Net Physics
+    // 5. Step 240Hz Ball + Verlet Net Physics
     this.physics.stepFrame(
       dt,
       timeScale,
@@ -1103,9 +1562,7 @@ export class GameEngine {
       this.wind.z,
       this.hoop.net,
       {
-        onFloorBounce: (speed) => {
-          this.sound.playBounce(speed);
-        },
+        onFloorBounce: (speed) => this.sound.playBounce(speed),
         onRimHit: (impactSpeed, contactPos, downwardImpulse) => {
           this.hoop.applyRimImpulse(downwardImpulse);
           this.sound.playRimHit(impactSpeed);
@@ -1125,92 +1582,56 @@ export class GameEngine {
       }
     );
 
-    if (this.shotInFlight) {
+    if (this.shotInFlight && this.physics.isShotActive) {
       this.effects.ballMesh.position.copy(this.physics.pos);
       this.effects.ballMesh.quaternion.copy(this.physics.quat);
 
-      // Hot streak / Overdrive ember trail
       if ((this.streak >= 3 || this.overdrive >= 100) && timeSec - this.lastEmberSpawnTime > 0.018) {
         this.lastEmberSpawnTime = timeSec;
         this.effects.spawnEmberTrail(this.physics.pos, this.physics.vel, this.overdrive >= 100);
       }
     }
 
-    // 7. Sync Verlet Net, Breakaway Rim, Shatter System, Shot Clock & Arenas
+    // 6. Sync Verlet Net, Hoop, Shot Clock & Arena Displays
     this.hoop.net.syncMeshes();
     this.hoop.update(dt * timeScale, this.overdrive >= 100);
 
-    const isUntimed = this.settings.mode === 'freestyle' || this.settings.mode === 'suddendeath';
-    this.hoop.shotClock.update(this.timeRemaining, this.streak, this.overdrive >= 100, isUntimed);
-    this.arena.update(
-      dt,
-      this.score,
-      this.streak,
-      this.timeRemaining,
-      isUntimed,
-      MODE_LABELS[this.settings.mode],
-      this.overdrive >= 100
-    );
-
-    // 8. Trajectory Preview, Hotspot Marker & 3-Point Rack
-    if (this.phase === 'playing' && !this.shotInFlight) {
-      this.camera.updateMatrixWorld();
-      const rimProj = new THREE.Vector3(HOOP.rimCenterX, HOOP.rimCenterY, HOOP.rimCenterZ).project(this.camera);
-      this.input.setDefaultRimNdc(rimProj.x, rimProj.y);
-
-      if (this.input.isCharging) {
-        if (!this.lockedChargeTarget) {
-          this.lockedChargeTarget = this.resolveCursorAimTarget();
-        }
-      } else {
-        this.lockedChargeTarget = null;
-      }
-    } else {
-      this.lockedChargeTarget = null;
-    }
-
-    const showPreview =
-      this.phase === 'playing' &&
-      this.settings.trajectoryPreview &&
-      !this.shotInFlight &&
-      !this.hoop.backboardShattered;
-    if (showPreview) {
-      const startPos = this.getShooterBallHoldPosition();
-      const aimTarget = this.resolveCursorAimTarget();
-      this.aimMode = aimTarget.mode;
-      this.aimTargetPoint.copy(aimTarget.point);
-
-      const powerMult = this.input.getPreviewPowerMultiplier();
-      const preview = this.computeAimedShot(startPos, aimTarget, powerMult);
-      this.aimOffsetXMeters = preview.lateralErrorMeters;
-
-      const inSweet =
-        (this.input.isCharging &&
-          Math.abs(this.input.currentMeterValue - this.input.sweetSpotCenter) <= this.input.sweetSpotHalfWidth) ||
-        (this.input.isDraggingSwipe && Math.abs(powerMult - 1.0) <= 0.02);
-      this.previewLock = this.effects.updateTrajectoryPreview(
-        true,
-        startPos,
-        preview.velocity,
-        preview.spin,
-        this.wind.x,
-        this.wind.z,
-        inSweet,
-        timeSec
+    if (this.settings.mode === 'match3v3') {
+      this.hoop.shotClock.update(this.match3v3.shotClock, this.streak, this.overdrive >= 100, false);
+      this.arena.update(
+        dt,
+        this.match3v3.homeScore,
+        this.streak,
+        this.match3v3.shotClock,
+        false,
+        `3v3 ${this.match3v3.homeScore}-${this.match3v3.awayScore}`,
+        this.overdrive >= 100
       );
     } else {
-      this.effects.updateTrajectoryPreview(false, this.physics.pos, this.physics.vel, this.physics.spin, 0, 0, false, timeSec);
+      const isUntimed = this.settings.mode === 'freestyle' || this.settings.mode === 'suddendeath';
+      this.hoop.shotClock.update(this.timeRemaining, this.streak, this.overdrive >= 100, isUntimed);
+      this.arena.update(
+        dt,
+        this.score,
+        this.streak,
+        this.timeRemaining,
+        isUntimed,
+        MODE_LABELS[this.settings.mode],
+        this.overdrive >= 100
+      );
     }
 
+    // 7. Hotspot Marker & 3-Point Rack (solo modes only)
+    const isSoloPlaying = this.phase === 'playing' && this.settings.mode !== 'match3v3';
     this.effects.updateHotspot(
       this.shooterX,
       this.shooterZ,
       this.spotMultiplier,
-      this.phase === 'playing' && this.settings.mode !== 'freestyle',
+      isSoloPlaying && this.settings.mode !== 'freestyle',
       timeSec
     );
     this.effects.updateRack(
-      this.phase === 'playing' && this.settings.mode === 'threepoint',
+      isSoloPlaying && this.settings.mode === 'threepoint',
       this.shooterX,
       this.shooterZ,
       this.rackBallIndex
@@ -1218,39 +1639,56 @@ export class GameEngine {
 
     this.effects.update(dt * timeScale, this.streak >= 3, this.overdrive >= 100);
 
-    // 9. Update Broadcast Camera
+    // 8. Update Broadcast Camera
     this.updateCamera(dt, timeSec);
 
-    // 10. Throttled UI Snapshot (~60Hz when charging/dragging, ~20Hz idle)
+    // 9. Throttled UI Snapshot (~60Hz when charging, ~20Hz otherwise)
     this.snapshotAccum += dt;
-    const snapInterval = this.input.isCharging || this.input.isDraggingSwipe ? 0.016 : 0.05;
+    const snapInterval = this.input.isCharging ? 0.016 : 0.05;
     if (this.snapshotAccum >= snapInterval) {
       this.snapshotAccum = 0;
       this.emitSnapshot();
     }
-    void this.shotDeadWaitTimer;
   }
 
-  private snapCameraBehindShooter(): void {
-    const camPose = this.computeShooterCameraPose(0);
-    this.cameraPosSmooth.copy(camPose.pos);
-    this.cameraLookAt.copy(camPose.lookAt);
-    this.camera.fov = 58;
+  // --- Broadcast Camera System ---
+
+  private snapCameraForCurrentMode(): void {
+    const pose = this.computeActiveCameraPose(0);
+    this.cameraPosSmooth.copy(pose.pos);
+    this.cameraLookAt.copy(pose.lookAt);
+    this.camera.fov = pose.fov;
     this.camera.updateProjectionMatrix();
     this.camera.position.copy(this.cameraPosSmooth);
     this.camera.lookAt(this.cameraLookAt);
   }
 
-  private computeShooterCameraPose(timeSec: number): { pos: THREE.Vector3; lookAt: THREE.Vector3 } {
+  private computeActiveCameraPose(timeSec: number): { pos: THREE.Vector3; lookAt: THREE.Vector3; fov: number } {
+    if (this.settings.mode === 'match3v3') {
+      const handler = this.match3v3.getBallHandler();
+      const focusX = this.shotInFlight ? this.physics.pos.x : handler?.pos.x ?? this.match3v3.getActiveUserPlayer().pos.x;
+      if (this.settings.cameraMode === 'sideline') {
+        return {
+          pos: new THREE.Vector3(-12.5, 5.6, 5.8 + focusX * 0.08),
+          lookAt: new THREE.Vector3(0, 1.8, 4.2),
+          fov: 52,
+        };
+      }
+      return {
+        pos: new THREE.Vector3(focusX * 0.38, 5.15, 13.9),
+        lookAt: new THREE.Vector3(focusX * 0.28, 1.55, 4.4),
+        fov: 52,
+      };
+    }
+
+    // Solo Over-the-Shoulder behind animated #0 player
     const dx = HOOP.rimCenterX - this.shooterX;
     const dz = HOOP.rimCenterZ - this.shooterZ;
     const dist = Math.max(0.5, Math.hypot(dx, dz));
     const ux = dx / dist;
     const uz = dz / dist;
-
-    // Pull camera back comfortably behind shooter so full arc + hoop + reticle fit cleanly
     const nearSideline = Math.abs(this.shooterX) > 5.4;
-    const backDist = nearSideline ? 1.55 : 2.10;
+    const backDist = nearSideline ? 2.85 : 4.25;
     const rightX = -uz;
     const rightZ = ux;
 
@@ -1258,64 +1696,54 @@ export class GameEngine {
       ? Math.min(BALL.jumpLiftMeters, (this.input.currentMeterValue / 0.78) * BALL.jumpLiftMeters)
       : this.releaseJumpLift;
 
-    const swayX = Math.sin(timeSec * 1.1) * 0.02;
-    const swayY = Math.cos(timeSec * 1.55) * 0.014;
+    const swayX = Math.sin(timeSec * 1.1) * 0.018;
+    const swayY = Math.cos(timeSec * 1.5) * 0.012;
 
-    let camX = this.shooterX - ux * backDist + rightX * 0.1 + swayX;
-    const camY = 2.38 + lift * 0.72 + swayY;
-    let camZ = this.shooterZ - uz * backDist + rightZ * 0.1;
+    const camX = Math.max(-7.95, Math.min(7.95, this.shooterX - ux * backDist + rightX * 0.42 + swayX));
+    const camY = 2.85 + lift * 0.6 + swayY;
+    const camZ = Math.max(0.5, Math.min(14.9, this.shooterZ - uz * backDist + rightZ * 0.42));
 
-    // Clamp cleanly inside court fences/boards
-    camX = Math.max(-7.95, Math.min(7.95, camX));
-    camZ = Math.max(0.5, Math.min(14.6, camZ));
-
-    // Keep lookAt steady at rim center so cursor aiming stays 1:1 with backboard & rim
-    const lookAt = new THREE.Vector3(
-      HOOP.rimCenterX,
-      3.04 + lift * 0.12,
-      HOOP.rimCenterZ
-    );
-    return { pos: new THREE.Vector3(camX, camY, camZ), lookAt };
+    return {
+      pos: new THREE.Vector3(camX, camY, camZ),
+      lookAt: new THREE.Vector3(HOOP.rimCenterX, 1.88 + lift * 0.1, HOOP.rimCenterZ),
+      fov: 58,
+    };
   }
 
   private updateCamera(dt: number, timeSec: number): void {
     if (this.phase === 'title') {
-      this.titleOrbitAngle += dt * 0.16;
-      const orbitRadius = 7.4;
+      this.titleOrbitAngle += dt * 0.14;
       const targetPos = new THREE.Vector3(
-        Math.sin(this.titleOrbitAngle) * orbitRadius * 0.78,
-        2.65 + Math.sin(timeSec * 0.45) * 0.45,
-        HOOP.rimCenterZ + Math.cos(this.titleOrbitAngle * 0.5) * 1.4 + 6.2
+        Math.sin(this.titleOrbitAngle) * 6.8,
+        3.65 + Math.sin(timeSec * 0.4) * 0.35,
+        12.4 + Math.cos(this.titleOrbitAngle * 0.5) * 1.4
       );
-      const targetLook = new THREE.Vector3(0, 2.55, HOOP.rimCenterZ + 0.6);
-      this.cameraPosSmooth.lerp(targetPos, Math.min(1, dt * 3.0));
-      this.cameraLookAt.lerp(targetLook, Math.min(1, dt * 3.0));
-      this.camera.fov += (50 - this.camera.fov) * Math.min(1, dt * 4);
-      this.camera.updateProjectionMatrix();
+      const targetLook = new THREE.Vector3(0, 1.85, 4.8);
+      this.cameraPosSmooth.lerp(targetPos, Math.min(1, dt * 2.8));
+      this.cameraLookAt.lerp(targetLook, Math.min(1, dt * 2.8));
+      if (Math.abs(this.camera.fov - 50) > 0.05) {
+        this.camera.fov += (50 - this.camera.fov) * Math.min(1, dt * 4);
+        this.camera.updateProjectionMatrix();
+      }
     } else if (this.slowMoTimer > 0) {
-      // Dramatic slow-mo zoom toward shattering glass
-      const dramaticPos = new THREE.Vector3(
-        this.shooterX * 0.25 + 1.4,
-        2.95,
-        HOOP.rimCenterZ + 4.35
-      );
+      const dramaticPos = new THREE.Vector3(1.6, 2.95, HOOP.rimCenterZ + 4.35);
       const dramaticLook = new THREE.Vector3(0, 3.25, HOOP.backboardFrontZ);
       this.cameraPosSmooth.lerp(dramaticPos, Math.min(1, dt * 5.0));
       this.cameraLookAt.lerp(dramaticLook, Math.min(1, dt * 7.0));
-      this.camera.fov += (44 - this.camera.fov) * Math.min(1, dt * 6);
-      this.camera.updateProjectionMatrix();
-    } else {
-      const pose = this.computeShooterCameraPose(timeSec);
-      if (this.shotInFlight) {
-        // Blend gaze gently toward the flying ball
-        pose.lookAt.lerp(this.physics.pos, 0.32);
-        pose.pos.y += 0.16;
+      if (Math.abs(this.camera.fov - 44) > 0.05) {
+        this.camera.fov += (44 - this.camera.fov) * Math.min(1, dt * 6);
+        this.camera.updateProjectionMatrix();
       }
-      const lerpRate = this.shotInFlight ? 5.5 : 8.5;
+    } else {
+      const pose = this.computeActiveCameraPose(timeSec);
+      if (this.shotInFlight && this.settings.mode !== 'match3v3') {
+        pose.lookAt.lerp(this.physics.pos, 0.28);
+      }
+      const lerpRate = this.settings.mode === 'match3v3' ? 4.8 : this.shotInFlight ? 5.5 : 8.2;
       this.cameraPosSmooth.lerp(pose.pos, Math.min(1, dt * lerpRate));
-      this.cameraLookAt.lerp(pose.lookAt, Math.min(1, dt * 9.5));
+      this.cameraLookAt.lerp(pose.lookAt, Math.min(1, dt * (lerpRate + 1.4)));
 
-      const targetFov = 58 + this.releaseFovBoost;
+      const targetFov = pose.fov + this.releaseFovBoost;
       if (Math.abs(this.camera.fov - targetFov) > 0.05) {
         this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
         this.camera.updateProjectionMatrix();
@@ -1331,6 +1759,32 @@ export class GameEngine {
     this.camera.lookAt(this.cameraLookAt);
   }
 
+  private computeMeterScreenPos(): { x: number; y: number } | null {
+    if (this.phase !== 'playing' || !this.input.isCharging) return null;
+    const model =
+      this.settings.mode === 'match3v3' ? this.match3v3.getActiveUserPlayer().model : this.soloPlayer;
+    model.getRightShoulderWorldPosition(this.tmpVec);
+
+    // Offset slightly right of shoulder in camera space so curved arc hugs the shooter cleanly
+    this.camera.getWorldDirection(this.tmpForward);
+    this.tmpRight.crossVectors(this.tmpForward, this.camera.up).normalize();
+    this.tmpVecB.copy(this.tmpVec).addScaledVector(this.tmpRight, 0.55);
+    this.tmpVecB.y += 0.35;
+    this.tmpVecB.project(this.camera);
+
+    if (this.tmpVecB.z < -1 || this.tmpVecB.z > 1) return null;
+
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const sx = (this.tmpVecB.x * 0.5 + 0.5) * w;
+    const sy = (-this.tmpVecB.y * 0.5 + 0.5) * h;
+
+    return {
+      x: Math.round(Math.max(104, Math.min(w - 104, sx))),
+      y: Math.round(Math.max(120, Math.min(h - 150, sy))),
+    };
+  }
+
   private render(): void {
     if (this.settings.quality === 'balanced') {
       this.renderer.render(this.scene, this.camera);
@@ -1340,21 +1794,26 @@ export class GameEngine {
   }
 
   private emitSnapshot(): void {
+    const is3v3 = this.settings.mode === 'match3v3';
+    const activePlayer = is3v3 ? this.match3v3.getActiveUserPlayer() : null;
+    const spotDist = is3v3
+      ? Math.hypot((activePlayer?.pos.x ?? 0) - HOOP.rimCenterX, (activePlayer?.pos.z ?? 8) - HOOP.rimCenterZ)
+      : Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ);
+
     this.onSnapshot({
       phase: this.phase,
       mode: this.settings.mode,
       venue: this.settings.venue,
       skin: this.settings.skin,
-      controlScheme: this.settings.controlScheme,
+      difficulty: this.settings.difficulty,
+      cameraMode: this.settings.cameraMode,
       quality: this.settings.quality,
-      aimAssist: this.settings.aimAssist,
-      trajectoryPreview: this.settings.trajectoryPreview,
       muted: this.settings.muted,
 
-      score: this.score,
+      score: is3v3 ? this.match3v3.homeScore : this.score,
       highScore: this.highScores[this.settings.mode],
-      timeRemaining: this.timeRemaining,
-      shotActive: this.shotInFlight,
+      timeRemaining: is3v3 ? this.match3v3.shotClock : this.timeRemaining,
+      shotActive: this.shotInFlight || this.soloDunkActive,
       streak: this.streak,
       bestStreak: this.bestStreak,
       overdrive: this.overdrive,
@@ -1368,10 +1827,12 @@ export class GameEngine {
       swishes: this.swishes,
       shatterCount: this.shatterCount,
 
-      spotLabel: this.spotLabel,
-      spotMultiplier: this.spotMultiplier,
-      spotDistanceMeters: Math.hypot(this.shooterX - HOOP.rimCenterX, this.shooterZ - HOOP.rimCenterZ),
-      isThreePointer: this.spotIsThree,
+      spotLabel: is3v3 ? '3v3 半場比賽' : this.spotLabel,
+      spotMultiplier: is3v3 ? 1 : this.spotMultiplier,
+      spotDistanceMeters: spotDist,
+      isThreePointer: is3v3
+        ? this.computeIsThreePointer(activePlayer?.pos.x ?? 0, activePlayer?.pos.z ?? 8)
+        : this.spotIsThree,
 
       rackIndex: this.rackIndex,
       rackBallIndex: this.rackBallIndex,
@@ -1381,17 +1842,16 @@ export class GameEngine {
 
       meterValue: this.input.currentMeterValue,
       meterCharging: this.input.isCharging,
-      isDraggingSwipe: this.input.isDraggingSwipe,
-      previewLock: this.previewLock,
-      aimMode: this.aimMode,
-      aimTargetY: this.aimTargetPoint.y,
+      isDunkCharging: this.input.isDunkCharging,
       sweetSpotCenter: this.input.sweetSpotCenter,
       sweetSpotHalfWidth: this.input.sweetSpotHalfWidth,
-      aimOffsetX: Math.max(-this.input.maxAimOffsetX, Math.min(this.input.maxAimOffsetX, this.aimOffsetXMeters)),
-      maxAimOffsetX: this.input.maxAimOffsetX,
+      contestPct: this.currentContestPct,
+      contestTier: this.currentContestTier,
+      meterScreenPos: this.computeMeterScreenPos(),
 
       wind: { ...this.wind },
       lastShot: this.lastShot,
+      match3v3: is3v3 ? this.match3v3.getSnapshot() : null,
     });
   }
 
@@ -1410,6 +1870,8 @@ export class GameEngine {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
     this.input.dispose();
+    this.match3v3.dispose();
+    this.soloPlayer.dispose();
     this.arena.dispose();
     this.hoop.dispose();
     this.effects.dispose();

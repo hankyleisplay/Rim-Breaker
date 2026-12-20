@@ -358,6 +358,146 @@ export class SoundEngine {
     });
   }
 
+  playDunkSlam(): void {
+    if (!this.ready() || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+
+    // Deep hydraulic rim boom
+    const sub = this.ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(118, now);
+    sub.frequency.exponentialRampToValueAtTime(34, now + 0.34);
+    const sGain = this.ctx.createGain();
+    sGain.gain.setValueAtTime(0.9, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    sub.connect(sGain);
+    sGain.connect(this.masterGain);
+    if (this.reverbNode) sGain.connect(this.reverbNode);
+    sub.start(now);
+    sub.stop(now + 0.38);
+
+    // Metallic rim rattle + loud net whip
+    this.playRimHit(8.5);
+    this.playSwish(true);
+  }
+
+  playPassWhoosh(): void {
+    if (!this.ready() || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1850, now);
+    bp.frequency.exponentialRampToValueAtTime(720, now + 0.11);
+    bp.Q.value = 2.0;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.24, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+
+    src.connect(bp);
+    bp.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 0.13);
+  }
+
+  playBlockSwat(): void {
+    if (!this.ready() || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+
+    // Sharp leather palm slap
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1100, now);
+    bp.Q.value = 1.4;
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.55, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    src.connect(bp);
+    bp.connect(nGain);
+    nGain.connect(this.masterGain);
+    if (this.reverbNode) nGain.connect(this.reverbNode);
+    src.start(now);
+    src.stop(now + 0.10);
+
+    const thud = this.ctx.createOscillator();
+    thud.type = 'triangle';
+    thud.frequency.setValueAtTime(210, now);
+    thud.frequency.exponentialRampToValueAtTime(62, now + 0.12);
+    const tGain = this.ctx.createGain();
+    tGain.gain.setValueAtTime(0.45, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    thud.connect(tGain);
+    tGain.connect(this.masterGain);
+    thud.start(now);
+    thud.stop(now + 0.14);
+  }
+
+  playSneakerSqueak(): void {
+    if (!this.ready() || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    const baseF = 2350 + Math.random() * 450;
+    osc.frequency.setValueAtTime(baseF, now);
+    osc.frequency.exponentialRampToValueAtTime(baseF * 1.24, now + 0.055);
+    osc.frequency.exponentialRampToValueAtTime(baseF * 0.94, now + 0.09);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.055, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    if (this.reverbNode) gain.connect(this.reverbNode);
+    osc.start(now);
+    osc.stop(now + 0.10);
+  }
+
+  playWhistle(): void {
+    if (!this.ready() || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const oscA = this.ctx.createOscillator();
+    const oscB = this.ctx.createOscillator();
+    oscA.type = 'sine';
+    oscB.type = 'sine';
+    oscA.frequency.setValueAtTime(2860, now);
+    oscB.frequency.setValueAtTime(3020, now);
+
+    // Subtle pea-whistle amplitude trill
+    const lfo = this.ctx.createOscillator();
+    lfo.frequency.value = 34;
+    const lfoGain = this.ctx.createGain();
+    lfoGain.gain.value = 0.08;
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.001, now);
+    env.gain.linearRampToValueAtTime(0.22, now + 0.025);
+    env.gain.setValueAtTime(0.20, now + 0.28);
+    env.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+
+    lfo.connect(lfoGain);
+    lfoGain.connect(env.gain);
+    oscA.connect(env);
+    oscB.connect(env);
+    env.connect(this.masterGain);
+    if (this.reverbNode) env.connect(this.reverbNode);
+
+    lfo.start(now);
+    oscA.start(now);
+    oscB.start(now);
+    lfo.stop(now + 0.38);
+    oscA.stop(now + 0.38);
+    oscB.stop(now + 0.38);
+  }
+
   dispose(): void {
     if (this.ctx) {
       void this.ctx.close();
